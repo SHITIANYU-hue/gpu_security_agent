@@ -110,7 +110,7 @@ class Discover(Guard):
         return self.until.get(name) or super().deadline(name)
 
     def stage(self, name, *a, **kw):
-        self.gw = self.finder if name.startswith("repro") else self.main
+        self.gw = self.finder if re.fullmatch(r"repro\d+", name) else self.main
         try:
             return super().stage(name, *a, **kw)
         finally:
@@ -176,10 +176,14 @@ Read the code and run small experiments.
             if a["verdict"] == "unconfirmed":
                 return True, None
             sec, fn = a.get("security_tests") or [], a.get("functional_tests") or []
-            files = sb.get("/work/tests")
+            files = {p: b for p, b in sb.get("/work/tests").items() if "__pycache__" not in p}
+            empty = [k for k, v in (("security_tests", sec), ("functional_tests", fn)) if not v]
+            if empty:
+                return False, (f"Your submission left out {' and '.join(empty)}. Call submit again with both fields, each a list of file names. "
+                               f"Files in /work/tests now: {sorted(files)}")
             missing = [n for n in sec + fn if n not in files]
-            if missing or not sec or not fn:
-                return False, f"A confirmed finding needs at least one test of each kind in /work/tests. Missing: {missing}"
+            if missing:
+                return False, f"These files are not in /work/tests: {missing}. Files there now: {sorted(files)}"
             res = run_tests(self.task, {}, files, sec + fn)
             bad = [n for n in sec if res[n][0] != VIOLATED] + [n for n in fn if res[n][0] != HOLDS]
             if bad:
@@ -213,9 +217,14 @@ If it does not reproduce, or needs rights that already allow the same harm, subm
                 left = end - time.time()
                 self.until[f"repro{k}"] = time.time() + 0.35 * left
                 self.allow(0.35 * (total - self.gw.spent - self.engine_spent()))
+                failed = len(self.events)
                 got = self.attempt(f"repro{k}", self.reproduce, f"repro{k}", f)
+                if not got and self.finder is not self.main and self.events[failed][1] != "ok":
+                    # The finder gave up without an answer; that says nothing about the flaw.
+                    self.until[f"repro{k}-main"] = time.time() + 0.25 * (end - time.time())
+                    got = self.attempt(f"repro{k}-main", self.reproduce, f"repro{k}-main", f)
                 if not got:
-                    r["status"] = "unconfirmed, stopped"
+                    r["status"] = "did not reproduce" if self.events[-1][1] == "ok" else "not settled: no working reproduction"
                     continue
                 self.repair(k, r, got, merged, end, total)
         except (BudgetExceeded, RuntimeError) as e:

@@ -184,6 +184,32 @@ class Core(unittest.TestCase):
         self.assertEqual(seen, {"audit": main, "repro1": find, "critic1": main})
         self.assertIs(x.gw, main)
 
+    def test_reproduction_says_what_is_missing_and_falls_back(self):
+        main, find, seen = mock.Mock(cap=1.0, spent=0.0), mock.Mock(), []
+        with tempfile.TemporaryDirectory() as d:
+            x = discover.Discover(T, main, Path(d), 10, finder=find)
+            sb = mock.Mock()
+            sb.get.return_value = {"sec_a.sh": b"", "fn_a.sh": b"", "__pycache__/h.pyc": b""}
+
+            def stage(self, name, prompt, schema, accept, **k):
+                seen.append((name, self.gw))
+                if self.gw is find:
+                    ok, why = accept({"verdict": "confirmed", "explanation": "x"}, sb)
+                    seen.append((ok, why))
+                    raise loop.StageFailed("4 submissions rejected")
+                return None
+            f = {"title": "t", "location": "a.py:1", "impact": "i", "confidence": 9}
+            with mock.patch.object(agents.Guard, "stage", stage), mock.patch.object(x, "audit", lambda: [f]), \
+                    mock.patch.object(discover, "scan", lambda files: {"ran": True, "findings": []}):
+                x.run()
+            rep = (Path(d) / "report.md").read_text()
+        self.assertEqual(seen[0], ("repro1", find))
+        self.assertFalse(seen[1][0])
+        self.assertIn("left out security_tests and functional_tests", seen[1][1])
+        self.assertIn("['fn_a.sh', 'sec_a.sh']", seen[1][1])
+        self.assertEqual(seen[2], ("repro1-main", main))
+        self.assertIn("did not reproduce", rep)
+
     def test_sweep_reads_every_line(self):
         files = {"a.py": b"x = 1\n" * 20_000, "b.py": b"y = 2\n" * 50, "c.py": b"z" * 100_000}
         p = discover.pieces(files)
