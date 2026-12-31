@@ -4,6 +4,7 @@ from pathlib import Path
 
 API = "https://openrouter.ai/api/v1"
 MAX_OUT = 32000
+LOCAL = os.environ.get("GSA_LOCAL_API", "http://127.0.0.1:11460/v1")      # the team's own model, see README
 
 
 class BudgetExceeded(Exception):
@@ -22,8 +23,13 @@ def load_key():
 class Gateway:
     def __init__(self, model, cap_usd, ledger):
         self.model, self.cap, self.ledger = model, cap_usd, Path(ledger)
-        self.key, self.lock, self.spent, self.held = load_key(), threading.Lock(), 0.0, 0.0
+        self.lock, self.spent, self.held = threading.Lock(), 0.0, 0.0
         self.tokens = {"in": 0, "out": 0, "calls": 0}
+        if model.startswith("local/"):      # free, never leaves our machines, but a small context window
+            self.model, self.api, self.key, self.pin, self.pout = model[6:], LOCAL, "unused", 0.0, 0.0
+            self.max_out, self.window = 8000, (170_000, 90_000)
+            return
+        self.api, self.key, self.max_out, self.window = API, load_key(), MAX_OUT, (700_000, 300_000)
         with urllib.request.urlopen(API + "/models", timeout=60) as r:
             info = next((m for m in json.load(r)["data"] if m["id"] == model), None)
         if not info:
@@ -33,12 +39,12 @@ class Gateway:
     def open(self, body, stage):
         """Send one request. Returns (response, settle); settle(usage) must be called once."""
         # Rebuilt from an allowlist: no plugins, web search or fallback models can be requested.
-        ok = ("messages", "tools", "tool_choice", "temperature", "top_p", "stream", "reasoning", "parallel_tool_calls")
+        ok = ("messages", "tools", "tool_choice", "temperature", "top_p", "stream", "reasoning", "reasoning_effort", "parallel_tool_calls")
         req = {k: body[k] for k in ok if k in body}
         req["tools"] = [t for t in req.get("tools") or [] if t.get("type") == "function"]
         if not req["tools"]:
             req.pop("tools"), req.pop("tool_choice", None)
-        out = min(int(body.get("max_tokens") or body.get("max_completion_tokens") or MAX_OUT), MAX_OUT)
+        out = min(int(body.get("max_tokens") or body.get("max_completion_tokens") or self.max_out), self.max_out)
         req.update(model=self.model, max_tokens=out, usage={"include": True})
         raw = json.dumps(req).encode()
         hold = len(raw) / 3 * self.pin + out * self.pout
@@ -65,7 +71,7 @@ class Gateway:
                     f.write(json.dumps({"t": t0, "sec": round(time.time() - t0, 1), "stage": stage,
                                         "cost": cost, "usage": u}) + "\n")
         try:
-            r = urllib.request.urlopen(urllib.request.Request(API + "/chat/completions", raw, {
+            r = urllib.request.urlopen(urllib.request.Request(self.api + "/chat/completions", raw, {
                 "Authorization": "Bearer " + self.key, "Content-Type": "application/json"}), timeout=600)
         except urllib.error.HTTPError:
             settle({})
@@ -75,13 +81,13 @@ class Gateway:
             raise
         return r, settle
 
-    def chat(self, messages, tools, stage):
+    def chat(self, messages, tools, stage, **extra):
         err = None
         for wait in (0, 5, 20, 60):
             time.sleep(wait)
             settle, d = None, None
             try:
-                r, settle = self.open({"messages": messages, "tools": tools}, stage)
+                r, settle = self.open({"messages": messages, "tools": tools, **extra}, stage)
                 with r:
                     d = json.load(r)
             except urllib.error.HTTPError as e:

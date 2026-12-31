@@ -44,6 +44,14 @@ def tool(sb, name, a):
     return f"error: unknown tool {name}"
 
 
+def blank(m):
+    n = len(m["content"])
+    if n <= 300:
+        return 0
+    m["content"] = "[old output removed to save context; run the command again if needed]"
+    return n - len(m["content"])
+
+
 def shrink(messages, limit=700_000, target=300_000):
     """When the history is long, blank old tool results in one go; the newest 12 always stay.
     Trimming a little on every turn would change the prompt prefix each time and defeat the provider's cache."""
@@ -52,10 +60,13 @@ def shrink(messages, limit=700_000, target=300_000):
         return
     for m in [m for m in messages if m["role"] == "tool"][:-12]:
         if size <= target:
-            break
-        if len(m["content"]) > 300:
-            size -= len(m["content"])
-            m["content"] = "[old output removed to save context; run the command again if needed]"
+            return
+        size -= blank(m)
+    # A small window can be full with recent results alone: then only the newest two are sure to stay.
+    for m in [m for m in messages if m["role"] == "tool"][-12:-2]:
+        if size <= limit * 0.7:
+            return
+        size -= blank(m)
 
 
 def run_stage(gw, sb, stage, system, prompt, submit_schema, accept, log, deadline, max_turns=80, max_rejects=3):
@@ -82,7 +93,7 @@ def run_stage(gw, sb, stage, system, prompt, submit_schema, accept, log, deadlin
             closing = gw.forced = True      # work that is never submitted is lost, so the last calls can only submit
             note("closing", turn=turn)
             messages.append({"role": "user", "content": "Time is up. Only submit is available now. Submit the best result you have from what you already found."})
-        shrink(messages)
+        shrink(messages, *getattr(gw, "window", ()))
         choice = gw.chat(messages, tools[-1:] if closing else tools, stage)
         m = choice["message"]
         # reasoning_details must go back unchanged or some providers reject the next tool call.

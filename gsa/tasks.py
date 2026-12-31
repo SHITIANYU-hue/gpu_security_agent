@@ -98,7 +98,8 @@ class Task:
             tops = sorted({"/".join(p.split("/")[:-1]) for p in self.files if p.endswith("_test.go")})
             tops = [t for t in tops if any(self.graded(p) for p in self.files if p.startswith(t + "/"))]
             return "go build ./... && go test " + " ".join("./" + t for t in tops) if tops else "go build ./..."
-        return "make"
+        roots = {"Makefile", "makefile", "GNUmakefile"} & set(self.files)
+        return "make -C tests" if not roots and "tests/Makefile" in self.files else "make"
 
 
 def load(ids=None):

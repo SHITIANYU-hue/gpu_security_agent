@@ -19,6 +19,30 @@ FINDING = obj({"title": STR, "location": STR, "untrusted_input": STR, "requireme
               ["title", "location", "untrusted_input", "requirement", "impact", "confidence"])
 
 
+CODE = (".py", ".go", ".c", ".cc", ".cpp", ".h", ".hpp", ".cu", ".cuh", ".rs", ".sh")
+QUESTIONS = """Ask what each part must guarantee when its input is hostile (another tenant, an API client, a peer process, a container image, a model file, a user-edited config), then look for a path where the guarantee breaks: isolation between tenants, quota and device accounting, code execution from data, memory and size bounds, path and mount confinement, validation done on one path but not on its siblings.
+Code execution, access to another tenant's data or devices, wrong accounting, memory corruption and path escape matter more than resource exhaustion. Do not report style, missing hardening, or anything that needs an attacker who already has operator rights."""
+
+
+def pieces(files, size=40_000):
+    """Source code in numbered pieces small enough to read in one go. Long files are cut with a small overlap."""
+    out, cur = [], ""
+    for p in sorted(files):
+        lines = [f"{i} {l[:400]}" for i, l in enumerate(files[p].decode("utf-8", "replace").split("\n"), 1)]
+        while lines:
+            n = k = 0
+            while k < len(lines) and n < size:
+                n += len(lines[k]) + 1
+                k += 1
+            block = f"=== {p}\n" + "\n".join(lines[:k]) + "\n"
+            if cur and len(cur) + len(block) > size * 1.25:
+                out.append(cur)
+                cur = ""
+            cur += block
+            lines = lines[k - 15:] if k < len(lines) else []
+    return out + [cur] if cur else out
+
+
 def inventory(files):
     ext = collections.Counter(Path(p).suffix or Path(p).name for p in files if not p.startswith(("vendor/", "third_party/")))
     return {"files": len(files), "by_type": dict(ext.most_common(12)),
@@ -54,28 +78,69 @@ def scan(files):
 
 
 class Discover(Guard):
-    def __init__(self, task, gw, out, minutes, keep=2):
+    def __init__(self, task, gw, out, minutes, keep=2, finder=None):
         about = re.sub(r"## Security requirement.*", "", task.instruction, flags=re.S).strip()
         blind = dataclasses.replace(task, instruction=about + "\n\n" + SCOPE)
         blind._files = task.files
         super().__init__(blind, gw, out, minutes)
+        self.main, self.finder = gw, finder or gw      # the finder reads code and reproduces; gw patches and reviews
         self.keep, self.minutes, self.about, self.until = keep, minutes, about, {}
 
     def deadline(self, name):
         return self.until.get(name) or super().deadline(name)
 
+    def stage(self, name, *a, **kw):
+        self.gw = self.finder if name.startswith(("audit", "repro")) else self.main
+        try:
+            return super().stage(name, *a, **kw)
+        finally:
+            self.gw = self.main
+
     def brief(self):
         return self.about + "\n" + index(self.task)
 
+    def sweep(self):
+        """Read every source file once, piece by piece. Affordable because the finder is our own model."""
+        code = {p: b for p, b in self.task.files.items() if p.endswith(CODE) and self.task.graded(p)}
+        tool = [{"type": "function", "function": {"name": "submit", "description": "Hand in the suspected flaws of this piece, or an empty list.",
+                 "parameters": obj({"findings": {"type": "array", "items": FINDING}}, ["findings"])}}]
+        todo, notes, seen = pieces(code), [], 0
+        until = self.start + 0.6 * (self.until["audit"] - self.start)
+        for c in todo:
+            if time.time() > until:
+                break
+            try:
+                m = self.finder.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": f"""{self.about}
+
+You see one piece of the source, with line numbers. {QUESTIONS}
+Call submit with the flaws you suspect in this piece (at most 4), each with file and line and an honest confidence; an empty list is a normal answer.
+
+{c}"""}], tool, "sweep", reasoning_effort="low")["message"]      # with free thinking it runs into the output limit and hands in nothing
+                for call in m.get("tool_calls") or []:
+                    notes += [x for x in json.loads(call["function"]["arguments"])["findings"] if x.get("location") and x.get("title")]
+                seen += bool(m.get("tool_calls"))
+            except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as e:
+                self.events.append(["sweep piece failed", repr(e)[:200]])
+        self.events.append(["sweep", f"{seen} of {len(todo)} pieces, {len(notes)} suspicions"])
+        notes.sort(key=lambda x: -x["confidence"] if isinstance(x.get("confidence"), (int, float)) else 0)
+        (self.out / "sweep.json").write_text(json.dumps(notes, indent=1))
+        return notes
+
     def audit(self):
+        hints = ""
+        if self.finder is not self.main:
+            short = [{k: str(x.get(k, ""))[:300] for k in ("title", "location", "impact", "confidence")} for x in self.sweep()[:30]]
+            hints = ("\nA first pass read the code piece by piece, without seeing how the pieces connect, and suspects the following. Many will be wrong, "
+                     "and some may be duplicates. Check the serious ones against the code and its callers before you choose:\n" + json.dumps(short, indent=0) + "\n")
+
         def accept(a, sb):
             f = sorted(a["findings"], key=lambda x: -x["confidence"])
             return (True, f) if f else (False, "Submit your best candidates, with an honest confidence.")
         return self.stage("audit", f"""
 # This stage: find vulnerabilities. Do not fix anything.
-Nobody has told you where a flaw is, or that there is one. Ask what each part must guarantee when its input is hostile (another tenant, an API client, a peer process, a container image, a model file, a user-edited config), then look for a path where the guarantee breaks: isolation between tenants, quota and device accounting, code execution from data, memory and size bounds, path and mount confinement, validation done on one path but not on its siblings.
-Read the code and run small experiments. Do not report style, missing hardening, or anything that needs an attacker who already has operator rights.
-Submit at most {self.keep + 1} different candidates, strongest first. `requirement` states the property that must hold on every path, in general terms, not the fix. You have about 70 turns; note candidates as you go and submit in time.
+Nobody has told you where a flaw is, or that there is one. {QUESTIONS}
+Read the code and run small experiments.
+{hints}Submit at most {self.keep + 1} different candidates, strongest first. `requirement` states the property that must hold on every path, in general terms, not the fix. You have about 70 turns. Old command output is removed when the history gets long, so keep notes in /work/notes.md: files already read, and each candidate with file and line. Submit in time.
 """, obj({"findings": {"type": "array", "items": FINDING}}, ["findings"]), accept, max_turns=80)
 
     def reproduce(self, name, f):
@@ -109,7 +174,7 @@ If it does not reproduce, or needs rights that already allow the same harm, subm
         rep = {"inventory": inv, "scanners": sc, "findings": []}
         end, total, merged = self.start + self.seconds, self.cap, {}
         try:
-            self.until["audit"] = self.start + 0.3 * self.seconds
+            self.until["audit"] = self.start + (0.3 if self.finder is self.main else 0.45) * self.seconds
             self.allow(0.35 * total)
             cands = self.attempt("audit", self.audit) or []
             for k, f in enumerate(cands, 1):

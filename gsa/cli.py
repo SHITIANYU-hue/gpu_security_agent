@@ -27,11 +27,11 @@ def grade(task, patch):
     return res
 
 
-def one(task, agent, model, cap, minutes, root):
+def one(task, agent, model, cap, minutes, root, finder=None):
     out = root / agent / task.id
     out.mkdir(parents=True)
     t0 = time.time()
-    r = {"task": task.id, "agent": agent, "model": model, "cap_usd": cap}
+    r = {"task": task.id, "agent": agent, "model": model, "finder": finder, "cap_usd": cap}
     try:
         if agent == "opencode":
             patch, ev = agents.run_opencode(task, model, cap, out, minutes)
@@ -39,7 +39,8 @@ def one(task, agent, model, cap, minutes, root):
             patch, ev = agents.Guard(task, Gateway(model, cap, out / "ledger.jsonl"), out, minutes).run()
         elif agent == "discover":
             from . import discover
-            patch, ev = discover.Discover(task, Gateway(model, cap, out / "ledger.jsonl"), out, minutes).run()
+            f = Gateway(finder, cap, out / "ledger.jsonl") if finder else None
+            patch, ev = discover.Discover(task, Gateway(model, cap, out / "ledger.jsonl"), out, minutes, finder=f).run()
         else:
             patch, ev = agents.Staged(task, agent, Gateway(model, cap, out / "ledger.jsonl"), out, minutes).run()
         r.update(events=ev, minutes=round((time.time() - t0) / 60, 1))
@@ -59,13 +60,14 @@ def main():
     p.add_argument("--agent", nargs="+", required=True, choices=["opencode", "discover", *agents.VARIANTS])
     p.add_argument("--tasks", nargs="+", required=True)
     p.add_argument("--model", required=True)
+    p.add_argument("--finder", help="discover only: model that audits and reproduces, e.g. local/NAME for our own server")
     p.add_argument("--cap", type=float, required=True, help="USD per agent per task")
     p.add_argument("--minutes", type=int, default=60)
     p.add_argument("--jobs", type=int, default=2)
     a = p.parse_args()
     root = tasks.ROOT / "runs" / time.strftime("%Y%m%d-%H%M%S")
     with ThreadPoolExecutor(a.jobs) as ex:
-        list(ex.map(lambda x: one(*x, a.model, a.cap, a.minutes, root),
+        list(ex.map(lambda x: one(*x, a.model, a.cap, a.minutes, root, a.finder),
                     [(t, g) for t in tasks.load(a.tasks) for g in a.agent]))
     print(root)
 

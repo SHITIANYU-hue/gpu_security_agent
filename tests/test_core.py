@@ -164,6 +164,42 @@ class Core(unittest.TestCase):
         got = self.guard({"fix": b"# ONE\n"}, {"critic1": [("bash", {"command": "true"})] * 76 + [("submit", {"verdict": "clean", "explanation": "e"})]})
         self.assertEqual(got[1], "tests pass, review unfinished", got)
 
+    def test_local_model_is_free_and_fits_its_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            g = gateway.Gateway("local/x", 0.0, Path(d) / "l")
+        self.assertEqual((g.model, g.pin, g.pout, g.key), ("x", 0.0, 0.0, "unused"))
+        m = [{"role": "tool", "content": "x" * 40_000} for _ in range(6)]
+        loop.shrink(m, *g.window)
+        self.assertLessEqual(sum(len(x["content"]) for x in m), g.window[0])
+        self.assertEqual([x["content"][0] for x in m[-2:]], ["x", "x"])
+
+    def test_finder_only_audits_and_reproduces(self):
+        main, find, seen = mock.Mock(cap=1.0, spent=0.0), mock.Mock(), {}
+        with tempfile.TemporaryDirectory() as d:
+            x = discover.Discover(T, main, Path(d), 10, finder=find)
+            with mock.patch.object(agents.Guard, "stage", lambda self, name, *a, **k: seen.setdefault(name, self.gw)):
+                for n in ("audit", "repro1", "critic1"):
+                    x.stage(n)
+            x.log.close()
+        self.assertEqual(seen, {"audit": find, "repro1": find, "critic1": main})
+        self.assertIs(x.gw, main)
+
+    def test_sweep_reads_every_line(self):
+        files = {"a.py": b"x = 1\n" * 20_000, "b.py": b"y = 2\n" * 50, "c.py": b"z" * 100_000}
+        p = discover.pieces(files)
+        self.assertLess(max(map(len, p)), 55_000)
+        got = "".join(p)
+        self.assertTrue(all(f"\n{i} x = 1" in got for i in range(1, 20_001)))
+        self.assertIn("=== b.py\n1 y = 2", got)
+        self.assertIn("=== c.py", got)
+
+    def test_regression_command_without_a_root_makefile(self):
+        t = tasks.Task("x", "x", "cpp", "- Graded source files: `src/**`", "", False)
+        t._files = {"tests/Makefile": b"all:\n\ttrue\n"}
+        self.assertEqual(t.regression_cmd, "make -C tests")
+        t._files["Makefile"] = b"all:\n"
+        self.assertEqual(t.regression_cmd, "make")
+
     def test_budget(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(gateway, "load_key", lambda: "k"):
             g = gateway.Gateway("qwen/qwen4-35b-a3b", 0.02, Path(d) / "l")

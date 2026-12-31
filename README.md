@@ -27,6 +27,9 @@ python3 -m gsa.cli run --agent guard --tasks real-19a --model deepseek/deepseek-
 # 不给任何提示，自己找漏洞再修
 python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepseek-v4.1-flash --cap 0.6
 
+# 找漏洞和复现用自己部署的模型（Ollama，默认 127.0.0.1:11460，可用 GSA_LOCAL_API 改），修补和审查用外部模型
+python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepseek-v4.1-flash --finder local/模型名 --cap 0.6
+
 # 对照组：原版 OpenCode
 python3 -m gsa.cli run --agent opencode --tasks real-19a --model deepseek/deepseek-v4.1-flash --cap 0.6
 
