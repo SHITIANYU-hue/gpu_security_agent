@@ -4,6 +4,7 @@ inventory -> scanners and code audit -> reproduction -> patch -> critic -> verif
 The task's security requirement and its list of graded files are never shown here. The agent gets the repository and one
 sentence saying what it is. Nothing is pushed or merged; the output is a report with patches."""
 import collections, dataclasses, json, re, shutil, subprocess, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from .agents import Guard, STR, STRS, SYSTEM, TEST_RULES, HOLDS, VIOLATED, diff_text, index, obj, run_tests, show
 from .gateway import BudgetExceeded
@@ -41,6 +42,25 @@ def pieces(files, size=40_000):
             cur += block
             lines = lines[k - 15:] if k < len(lines) else []
     return out + [cur] if cur else out
+
+
+def merge(notes):
+    """Suspicions about the same place become one entry; places named in more passes come first."""
+    groups = {}
+    for x in notes:
+        loc = str(x["location"])
+        f, line = re.search(r"[\w./-]+\.\w+", loc), re.search(r"[:\s](?:L|lines?\s*)?~?(\d+)", loc)
+        name, at = (f.group(0).split("/")[-1] if f else loc[:60]), int(line.group(1)) if line else 0
+        g = next((g for g in groups.setdefault(name, []) if abs(g["at"] - at) <= 40), None)
+        if not g:
+            g = {"location": loc, "at": at, "passes": set(), "titles": [], "confidence": 0}
+            groups[name].append(g)
+        g["passes"].add(x["pass"])
+        g["titles"].append(str(x["title"]))
+        c = x.get("confidence")
+        g["confidence"] = max(g["confidence"], c if isinstance(c, (int, float)) else 0)
+    out = [{"location": g["location"], "votes": len(g["passes"]), "confidence": g["confidence"], "titles": g["titles"]} for v in groups.values() for g in v]
+    return sorted(out, key=lambda g: (-g["votes"], -g["confidence"]))
 
 
 def inventory(files):
@@ -83,14 +103,14 @@ class Discover(Guard):
         blind = dataclasses.replace(task, instruction=about + "\n\n" + SCOPE)
         blind._files = task.files
         super().__init__(blind, gw, out, minutes)
-        self.main, self.finder = gw, finder or gw      # the finder reads code and reproduces; gw patches and reviews
+        self.main, self.finder = gw, finder or gw      # the finder sweeps and reproduces; gw judges, patches and reviews
         self.keep, self.minutes, self.about, self.until = keep, minutes, about, {}
 
     def deadline(self, name):
         return self.until.get(name) or super().deadline(name)
 
     def stage(self, name, *a, **kw):
-        self.gw = self.finder if name.startswith(("audit", "repro")) else self.main
+        self.gw = self.finder if name.startswith("repro") else self.main
         try:
             return super().stage(name, *a, **kw)
         finally:
@@ -99,39 +119,47 @@ class Discover(Guard):
     def brief(self):
         return self.about + "\n" + index(self.task)
 
-    def sweep(self):
-        """Read every source file once, piece by piece. Affordable because the finder is our own model."""
+    def sweep(self, sizes=(16_000, 20_000, 14_000, 24_000)):
+        """Our own model reads all the code several times, in small pieces cut at different places.
+        One pass names a real flaw less than half of the time; long thinking or large pieces did not help."""
         code = {p: b for p, b in self.task.files.items() if p.endswith(CODE) and self.task.graded(p)}
         tool = [{"type": "function", "function": {"name": "submit", "description": "Hand in the suspected flaws of this piece, or an empty list.",
                  "parameters": obj({"findings": {"type": "array", "items": FINDING}}, ["findings"])}}]
-        todo, notes, seen = pieces(code), [], 0
-        until = self.start + 0.6 * (self.until["audit"] - self.start)
-        for c in todo:
+        until, notes, log = self.start + 0.6 * (self.until["audit"] - self.start), [], []
+
+        def ask(job):
+            n, c = job
             if time.time() > until:
-                break
+                return None
             try:
                 m = self.finder.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": f"""{self.about}
 
 You see one piece of the source, with line numbers. {QUESTIONS}
 Call submit with the flaws you suspect in this piece (at most 4), each with file and line and an honest confidence; an empty list is a normal answer.
 
-{c}"""}], tool, "sweep", reasoning_effort="low")["message"]      # with free thinking it runs into the output limit and hands in nothing
-                for call in m.get("tool_calls") or []:
-                    notes += [x for x in json.loads(call["function"]["arguments"])["findings"] if x.get("location") and x.get("title")]
-                seen += bool(m.get("tool_calls"))
-            except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as e:
-                self.events.append(["sweep piece failed", repr(e)[:200]])
-        self.events.append(["sweep", f"{seen} of {len(todo)} pieces, {len(notes)} suspicions"])
-        notes.sort(key=lambda x: -x["confidence"] if isinstance(x.get("confidence"), (int, float)) else 0)
-        (self.out / "sweep.json").write_text(json.dumps(notes, indent=1))
-        return notes
+{c}"""}], tool, "sweep", reasoning_effort="none")["message"]
+                got = [x for call in m.get("tool_calls") or [] for x in json.loads(call["function"]["arguments"])["findings"]]
+                return [{**x, "pass": n} for x in got if x.get("location") and x.get("title")]
+            except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+                return None
+        for n, size in enumerate(sizes, 1):
+            todo = pieces(code, size)
+            with ThreadPoolExecutor(4) as ex:
+                res = list(ex.map(ask, [(n, c) for c in todo]))
+            log.append(f"{sum(r is not None for r in res)}/{len(todo)}")
+            notes += [x for r in res if r for x in r]
+        out = merge(notes)
+        self.events.append(["sweep", f"pieces answered per pass {', '.join(log)}; {len(out)} places suspected"])
+        (self.out / "sweep.json").write_text(json.dumps(out, indent=1))
+        return out
 
     def audit(self):
         hints = ""
         if self.finder is not self.main:
-            short = [{k: str(x.get(k, ""))[:300] for k in ("title", "location", "impact", "confidence")} for x in self.sweep()[:30]]
-            hints = ("\nA first pass read the code piece by piece, without seeing how the pieces connect, and suspects the following. Many will be wrong, "
-                     "and some may be duplicates. Check the serious ones against the code and its callers before you choose:\n" + json.dumps(short, indent=0) + "\n")
+            short = [f"- {x['location'][:120]} (named in {x['votes']} passes): {'; '.join(t[:160] for t in x['titles'][:3])}" for x in self.sweep()[:60]]
+            hints = ("\nA weaker model read all the code in small pieces, several times, without seeing how the pieces connect. It suspects the places below. "
+                     "Most are wrong or harmless, but real flaws are often among them. Go through the list, rule out what you can quickly, check the serious ones "
+                     "against the code and its callers, and also look where the list is silent:\n" + "\n".join(short) + "\n")
 
         def accept(a, sb):
             f = sorted(a["findings"], key=lambda x: -x["confidence"])

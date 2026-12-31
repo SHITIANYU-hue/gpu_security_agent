@@ -173,7 +173,7 @@ class Core(unittest.TestCase):
         self.assertLessEqual(sum(len(x["content"]) for x in m), g.window[0])
         self.assertEqual([x["content"][0] for x in m[-2:]], ["x", "x"])
 
-    def test_finder_only_audits_and_reproduces(self):
+    def test_finder_reproduces_but_does_not_judge(self):
         main, find, seen = mock.Mock(cap=1.0, spent=0.0), mock.Mock(), {}
         with tempfile.TemporaryDirectory() as d:
             x = discover.Discover(T, main, Path(d), 10, finder=find)
@@ -181,7 +181,7 @@ class Core(unittest.TestCase):
                 for n in ("audit", "repro1", "critic1"):
                     x.stage(n)
             x.log.close()
-        self.assertEqual(seen, {"audit": find, "repro1": find, "critic1": main})
+        self.assertEqual(seen, {"audit": main, "repro1": find, "critic1": main})
         self.assertIs(x.gw, main)
 
     def test_sweep_reads_every_line(self):
@@ -199,6 +199,12 @@ class Core(unittest.TestCase):
         self.assertEqual(t.regression_cmd, "make -C tests")
         t._files["Makefile"] = b"all:\n"
         self.assertEqual(t.regression_cmd, "make")
+
+    def test_places_named_in_more_passes_come_first(self):
+        n = lambda loc, p, c=50: {"location": loc, "title": "t", "confidence": c, "pass": p}
+        got = discover.merge([n("a/x.go:300", 1, 90), n("x.go:10-20", 1), n("a/x.go:12", 2), n("a/x.go line 14", 2), n("somewhere", 3, "high")])
+        self.assertEqual([(g["votes"], g["location"]) for g in got][:2], [(2, "x.go:10-20"), (1, "a/x.go:300")])
+        self.assertEqual(len(got), 3)
 
     def test_budget(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(gateway, "load_key", lambda: "k"):
