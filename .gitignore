@@ -1,0 +1,7 @@
+vendor/
+data/
+runs/
+__pycache__/
+*.env
+graders/
+reference/

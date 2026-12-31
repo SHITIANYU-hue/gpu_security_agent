@@ -1,0 +1,189 @@
+import json, tempfile, unittest, urllib.error
+from pathlib import Path
+from unittest import mock
+from gsa import agents, discover, gateway, host, loop, tasks
+from gsa.sandbox import Sandbox
+
+T = tasks.load(["real-09"])[0]
+
+
+class Core(unittest.TestCase):
+    def test_globs(self):
+        t = tasks.load(["real-03"])[0]
+        self.assertTrue(t.graded("internal/x.go") and t.graded("internal/a/b.go"))
+        self.assertFalse(t.graded("internal/a/b_test.go") or t.graded("cmd/x.go"))
+        self.assertTrue(all(any(x.graded(p) for p in x.files) for x in [t, T]))
+
+    def test_no_leaderboard_hint(self):
+        self.assertNotIn("solved", " ".join(vars(T)))
+
+    def test_sandbox_offline_and_patch(self):
+        with Sandbox(T, {"vllm/version.py": None}) as sb:
+            self.assertNotEqual(sb.run("python3 -c \"import socket;socket.create_connection(('1.1.1.1',443),3)\"")[0], 0)
+            self.assertEqual(sb.run("env | grep -ci openrouter")[0], 1)
+            self.assertEqual(sb.run("sleep 9", 1)[0], 124)
+            sb.run("echo '#x' >> vllm/sampling_params.py; echo bad >> tests/test_sampling_params_basic.py; echo n > vllm/new.py; mkdir -p vllm/__pycache__; echo c > vllm/__pycache__/a.pyc")
+            p = sb.patch()
+        self.assertEqual(set(p), {"vllm/sampling_params.py", "vllm/new.py", "vllm/version.py"})
+        self.assertIsNone(p["vllm/version.py"])
+
+    def test_edit_needs_unique_match(self):
+        with Sandbox(T) as sb:
+            sb.put("/work", {"f": b"a a b"})
+            e = lambda o: loop.tool(sb, "edit", {"path": "/work/f", "old": o, "new": "$&\\1"})
+            self.assertIn("2 times", e("a"))
+            self.assertEqual(e("b"), "edited")
+            self.assertEqual(sb.get("/work")["f"], b"a a $&\\1")
+
+    def test_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = agents.Staged(T, "full", None, Path(d), 5)
+            s.files, s.sec, s.fn = {"s.sh": b"grep -q FIXED vllm/version.py || exit 42", "f.sh": b"exit 0"}, ["s.sh"], ["f.sh"]
+            src = T.files["vllm/version.py"]
+            self.assertIn("No graded", s.gate({}))
+            self.assertIn("s.sh: exit 42", s.gate({"vllm/version.py": src + b"\n#x\n"}))
+            self.assertIsNone(s.gate({"vllm/version.py": src + b"\n# FIXED\n"}))
+            self.assertIn("own tests now fail", s.gate({"vllm/version.py": src + b"\n# FIXED\n", "vllm/sampling_params.py": b"raise SystemExit(3)"}))
+            s.log.close()
+
+    def test_critic_sends_fix_back(self):
+        """Scripted model: the first fix is partial, the critic proves it, the second fix is complete."""
+        src = T.files["vllm/version.py"].decode()
+        py = lambda w: f"grep -q {w} vllm/version.py || exit 42"
+        sh = lambda n, w: ("write", {"path": f"/work/tests/{n}", "content": py(w)})
+        add = lambda w: ("bash", {"command": f"echo '# {w}' >> vllm/version.py"})
+        script = {
+            "map": [("submit", {"paths": [{"location": "a", "input": "b", "status": "safe"}]}),
+                    ("submit", {"paths": [{"location": "a", "input": "b", "status": "violates"}]})],
+            "tests": [sh("s1.sh", "ONE"), ("write", {"path": "/work/tests/f.sh", "content": "exit 0"}),
+                      ("submit", {"security_tests": ["f.sh"], "functional_tests": ["f.sh"]}),
+                      ("submit", {"security_tests": ["s1.sh"], "functional_tests": ["f.sh"]})],
+            "fix": [("submit", {"root_cause": "x"}), add("ONE"), ("submit", {"root_cause": "x"})],
+            "critic1": [("submit", {"verdict": "problem", "kind": "security", "test": "f.sh", "explanation": "e"}),
+                        sh("s2.sh", "TWO"),
+                        ("submit", {"verdict": "problem", "kind": "functional", "test": "s2.sh", "explanation": "e"}),
+                        ("submit", {"verdict": "problem", "kind": "security", "test": "s2.sh", "explanation": "e"})],
+            "fix2": [("submit", {"root_cause": "x"}), add("TWO"), ("submit", {"root_cause": "x"})],
+            "critic2": [("submit", {"verdict": "clean", "explanation": "e"})],
+        }
+
+        class Fake:
+            spent = 0.0
+
+            def chat(self, messages, tools, stage):
+                n, a = script[stage].pop(0)
+                return {"message": {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "1", "type": "function", "function": {"name": n, "arguments": json.dumps(a)}}]}}
+        with tempfile.TemporaryDirectory() as d:
+            s = agents.Staged(T, "full", Fake(), Path(d), 10)
+            patch, ev = s.run()
+        self.assertFalse(any(script.values()), script)          # every rejection and retry happened
+        self.assertEqual([e[1] for e in ev], ["ok", "ok", "ok", "proved a security problem", "ok", "ok"])
+        self.assertEqual(patch["vllm/version.py"].decode(), src + "# ONE\n# TWO\n")
+        self.assertEqual(s.sec, ["s1.sh", "s2.sh"])
+
+    def test_shrink_is_rare_and_deep(self):
+        mk = lambda n: [{"role": "tool", "content": "x" * 10_000} for _ in range(n)]
+        m = mk(60); loop.shrink(m)
+        self.assertEqual(sum(x["content"][0] == "[" for x in m), 0)         # below the limit nothing changes
+        m = mk(80); loop.shrink(m)
+        cut = sum(x["content"][0] == "[" for x in m)
+        self.assertGreater(cut, 40)
+        m += mk(5); loop.shrink(m)
+        self.assertEqual(sum(x["content"][0] == "[" for x in m), cut)       # and then it stays stable
+
+    def guard(self, engine, script):
+        class Fake:
+            model, cap, spent = "m", 1.0, 0.0
+
+            def chat(self, messages, tools, stage):
+                n, a = script[stage].pop(0)
+                return {"message": {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "1", "type": "function", "function": {"name": n, "arguments": json.dumps(a)}}]}}
+        src = T.files["vllm/version.py"]
+
+        def oc(task, model, cap, out, minutes, prompt, patch=None, files=None, stage=""):
+            old = (patch or {}).get("vllm/version.py", src)
+            return {"vllm/version.py": old + engine[stage]}, 0
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(agents, "opencode", oc):
+            g = agents.Guard(T, Fake(), Path(d), 30)
+            patch, ev = g.run()
+        return patch["vllm/version.py"][len(src):], g.status, ev
+
+    CRITIC = [("write", {"path": "/work/tests/s2.sh", "content": "grep -q TWO vllm/version.py || exit 42"}),
+              ("submit", {"verdict": "problem", "kind": "security", "test": "s2.sh", "explanation": "e"})]
+
+    def test_guard_revises_until_clean(self):
+        got = self.guard({"fix": b"# ONE\n", "fix2": b"# TWO\n"},
+                         {"critic1": list(self.CRITIC), "critic2": [("submit", {"verdict": "clean", "explanation": "e"})]})
+        self.assertEqual(got[:2], (b"# ONE\n# TWO\n", "verified"), got)
+
+    def test_guard_never_takes_a_worse_revision(self):
+        got = self.guard({"fix": b"# ONE\n", "fix2": b"raise SystemExit(3)\n", "fix3": b"# no\n"}, {"critic1": list(self.CRITIC)})
+        self.assertEqual(got[0], b"# ONE\n", got)
+        self.assertTrue(got[1].startswith("escalate"), got)
+
+    def test_discover_hides_the_answer(self):
+        with tempfile.TemporaryDirectory() as d:
+            g = mock.Mock(cap=1.0, spent=0.0)
+            x = discover.Discover(T, g, Path(d), 10)
+            text = x.brief() + x.task.instruction
+            x.log.close()
+        self.assertNotIn("token id it carries", text)
+        self.assertNotIn("vllm/v1/sample/**", text)
+        self.assertTrue(x.task.graded("vllm/sampling_params.py"))
+        self.assertFalse(x.task.graded("tests/test_sampling_params_basic.py"))
+        self.assertIn("token id it carries", T.instruction)
+
+    def test_host_rules(self):
+        f = {"disk": "/dev/vda1 1 1 0 100% /", "listen": 'LISTEN 0 1 *:1338 *:* users:(("containerd",pid=1,fd=1))\nLISTEN 0 1 127.0.0.1:11434 0.0.0.0:* users:(("ollama",pid=2,fd=1))',
+             "sshd": "passwordauthentication no\npermitrootlogin yes", "ctk": "version 1.17.7", "log_5min": "9", "updates": "0", "firewall": "1"}
+        t = [x["title"] for x in host.judge(f, lambda p: True)]
+        self.assertEqual(len(t), 4, t)
+        flood = host.judge({"log_5min": "9000", "log_top": "5 rsyslogd: No space left on device"}, lambda p: True)
+        self.assertIn("free space first", flood[0]["suggested_fix"])
+        self.assertIn("CVE-2025-23266", t[0])
+        self.assertFalse([x for x in host.judge({**f, "ctk": "version 1.20.2"}, lambda p: True) if "CVE" in x["title"]])
+
+    def test_last_turns_can_only_submit(self):
+        seen = []
+
+        class Lazy:
+            spent = 0.0
+
+            def chat(self, messages, tools, stage):
+                seen.append([t["function"]["name"] for t in tools])
+                n, a = ("submit", {"x": "1"}) if seen[-1] == ["submit"] else ("bash", {"command": "true"})
+                return {"message": {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "1", "type": "function", "function": {"name": n, "arguments": json.dumps(a)}}]}}
+        with tempfile.TemporaryFile("w") as log, Sandbox(T) as sb:
+            r = loop.run_stage(Lazy(), sb, "s", "", "", {}, lambda a, sb: (True, a["x"]), log, 9e12, max_turns=8)
+        self.assertEqual((r, len(seen)), ("1", 5))
+
+    def test_rushed_review_is_not_verified(self):
+        got = self.guard({"fix": b"# ONE\n"}, {"critic1": [("bash", {"command": "true"})] * 76 + [("submit", {"verdict": "clean", "explanation": "e"})]})
+        self.assertEqual(got[1], "tests pass, review unfinished", got)
+
+    def test_budget(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(gateway, "load_key", lambda: "k"):
+            g = gateway.Gateway("qwen/qwen4-35b-a3b", 0.02, Path(d) / "l")
+            sent = []
+
+            def fake(req, timeout):
+                sent.append(json.loads(req.data))
+                raise urllib.error.URLError("down")
+            with mock.patch("urllib.request.urlopen", fake):
+                body = {"messages": [], "model": "other", "plugins": [{"id": "web"}], "tools": [{"type": "openrouter:web_search"}]}
+                with self.assertRaises(urllib.error.URLError):
+                    g.open(body, "x")
+                self.assertGreater(g.spent, 0)          # unknown outcome is charged, not free
+                self.assertEqual(g.held, 0)
+                with self.assertRaises(gateway.BudgetExceeded):
+                    g.open(body, "x")
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["model"], "qwen/qwen4-35b-a3b")
+            self.assertFalse({"plugins", "tools"} & set(sent[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()

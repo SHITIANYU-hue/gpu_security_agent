@@ -1,0 +1,101 @@
+"""The only path to the model. Pins one model, reserves worst-case cost before each call, writes a ledger."""
+import json, os, threading, time, urllib.error, urllib.request
+from pathlib import Path
+
+API = "https://openrouter.ai/api/v1"
+MAX_OUT = 32000
+
+
+class BudgetExceeded(Exception):
+    pass
+
+
+def load_key():
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return os.environ["OPENROUTER_API_KEY"]
+    for l in (Path.home() / ".config/gpu_security_agent/openrouter.env").read_text().splitlines():
+        if l.startswith("OPENROUTER_API_KEY="):
+            return l.split("=", 1)[1].strip()
+    raise RuntimeError("no OpenRouter key")
+
+
+class Gateway:
+    def __init__(self, model, cap_usd, ledger):
+        self.model, self.cap, self.ledger = model, cap_usd, Path(ledger)
+        self.key, self.lock, self.spent, self.held = load_key(), threading.Lock(), 0.0, 0.0
+        self.tokens = {"in": 0, "out": 0, "calls": 0}
+        with urllib.request.urlopen(API + "/models", timeout=60) as r:
+            info = next((m for m in json.load(r)["data"] if m["id"] == model), None)
+        if not info:
+            raise ValueError(f"unknown model {model}")
+        self.pin, self.pout = float(info["pricing"]["prompt"]), float(info["pricing"]["completion"])
+
+    def open(self, body, stage):
+        """Send one request. Returns (response, settle); settle(usage) must be called once."""
+        # Rebuilt from an allowlist: no plugins, web search or fallback models can be requested.
+        ok = ("messages", "tools", "tool_choice", "temperature", "top_p", "stream", "reasoning", "parallel_tool_calls")
+        req = {k: body[k] for k in ok if k in body}
+        req["tools"] = [t for t in req.get("tools") or [] if t.get("type") == "function"]
+        if not req["tools"]:
+            req.pop("tools"), req.pop("tool_choice", None)
+        out = min(int(body.get("max_tokens") or body.get("max_completion_tokens") or MAX_OUT), MAX_OUT)
+        req.update(model=self.model, max_tokens=out, usage={"include": True})
+        raw = json.dumps(req).encode()
+        hold = len(raw) / 3 * self.pin + out * self.pout
+        with self.lock:
+            if self.spent + self.held + hold > self.cap:
+                raise BudgetExceeded(f"spent ${self.spent:.3f} of ${self.cap:.2f}")
+            self.held += hold
+        t0, done = time.time(), []
+
+        def settle(usage):
+            if done:
+                return
+            done.append(1)
+            u = usage or {}
+            # No usage reported on a call that was sent: charge the reservation, never zero.
+            cost = float(u["cost"]) if u.get("cost") is not None else (0.0 if usage == {} else hold)
+            with self.lock:
+                self.held -= hold
+                self.spent += cost
+                self.tokens["in"] += u.get("prompt_tokens", 0)
+                self.tokens["out"] += u.get("completion_tokens", 0)
+                self.tokens["calls"] += 1
+                with self.ledger.open("a") as f:
+                    f.write(json.dumps({"t": t0, "sec": round(time.time() - t0, 1), "stage": stage,
+                                        "cost": cost, "usage": u}) + "\n")
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(API + "/chat/completions", raw, {
+                "Authorization": "Bearer " + self.key, "Content-Type": "application/json"}), timeout=600)
+        except urllib.error.HTTPError:
+            settle({})
+            raise
+        except BaseException:
+            settle(None)
+            raise
+        return r, settle
+
+    def chat(self, messages, tools, stage):
+        err = None
+        for wait in (0, 5, 20, 60):
+            time.sleep(wait)
+            settle, d = None, None
+            try:
+                r, settle = self.open({"messages": messages, "tools": tools}, stage)
+                with r:
+                    d = json.load(r)
+            except urllib.error.HTTPError as e:
+                err = f"HTTP {e.code}: {e.read()[:800].decode('utf-8', 'replace')}"
+                if e.code not in (408, 409, 429) and e.code < 500:
+                    raise RuntimeError(err)
+                continue
+            except (OSError, ValueError) as e:
+                err = repr(e)
+                continue
+            finally:
+                if settle:
+                    settle((d or {}).get("usage"))
+            if d.get("choices") and not d["choices"][0].get("error"):
+                return d["choices"][0]
+            err = json.dumps(d)[:800]
+        raise RuntimeError(f"model call failed: {err}")
