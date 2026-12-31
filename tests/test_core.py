@@ -210,6 +210,16 @@ class Core(unittest.TestCase):
         self.assertEqual(seen[2], ("repro1-main", main))
         self.assertIn("did not reproduce", rep)
 
+    def test_a_dead_finder_does_not_stop_the_run(self):
+        main, find = mock.Mock(cap=1.0, spent=0.0), mock.Mock()
+        with tempfile.TemporaryDirectory() as d:
+            x = discover.Discover(T, main, Path(d), 10, finder=find)
+            with mock.patch.object(agents.Guard, "stage", side_effect=RuntimeError("connection refused")):
+                self.assertRaises(loop.StageFailed, x.stage, "repro1")
+                self.assertRaises(RuntimeError, x.stage, "audit")
+            self.assertIs(x.gw, main)
+            x.log.close()
+
     def test_later_repair_cannot_undo_an_earlier_one(self):
         one = ({"s.sh": b"grep -q good a.py || exit 42"}, ["s.sh"])
         with tempfile.TemporaryDirectory() as d:
@@ -248,6 +258,7 @@ class Core(unittest.TestCase):
     def test_budget(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(gateway, "load_key", lambda: "k"):
             g = gateway.Gateway("qwen/qwen4-35b-a3b", 0.02, Path(d) / "l")
+            g.pin, g.pout = 1e-7, 5e-7          # live prices change
             sent = []
 
             def fake(req, timeout):

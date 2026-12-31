@@ -14,6 +14,7 @@
 - 修补用原版 [OpenCode](https://opencode.ai)，其余由本仓库的控制程序负责。
 - 审查 agent 说补丁有问题，必须给出一个能跑、会失败的测试。
 - 新一版补丁要通过所有测试才会替换旧的。审查没做完时标“审查未完成”，不标“已验证”。
+- 一次修多个漏洞时，后面的补丁必须继续通过前面所有漏洞的测试。
 - 每次运行都在断网的一次性容器里，只能访问指定模型，花费有上限，每次调用都记账。
 
 ## 用法
@@ -25,10 +26,10 @@
 python3 -m gsa.cli run --agent guard --tasks real-19a --model deepseek/deepseek-v4.1-flash --cap 0.6
 
 # 不给任何提示，自己找漏洞再修
-python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepseek-v4.1-flash --cap 0.6
+python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepseek-v4.1-flash --cap 3 --minutes 120
 
-# 找漏洞和复现用自己部署的模型（Ollama，默认 127.0.0.1:11460，可用 GSA_LOCAL_API 改），修补和审查用外部模型
-python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepseek-v4.1-flash --finder local/模型名 --cap 0.6
+# 自己部署的模型（Ollama，默认 127.0.0.1:11460，可用 GSA_LOCAL_API 改）先扫全部代码并尝试复现，外部模型判断、修补和审查；它做不到时由外部模型接手
+python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepseek-v4.1-flash --finder local/模型名 --cap 3 --minutes 120
 
 # 对照组：原版 OpenCode
 python3 -m gsa.cli run --agent opencode --tasks real-19a --model deepseek/deepseek-v4.1-flash --cap 0.6
@@ -52,4 +53,6 @@ python3 -m gsa.host root@HOST --key KEYFILE --out runs/host
 
 ## 现状
 
-第一版，流程已经跑通。目前只在两道调试用过的题上试过，还没有正式成绩；GPUArmorBench 的官方评分器没有公开，正式对比会用自写的评分测试，并和同一模型的 OpenCode 比较。
+“不给提示、自己找漏洞再修”的流程在两道调试题上试过：real-19a 找到并修好，通过全部自写评分测试；real-28a 找到并修好了主要漏洞，还差一项测试。这两道题参与过调试，不能当成绩。
+
+GPUArmorBench 的官方评分器没有公开，正式对比用自写的评分测试，在没有调试过的题上和同一模型的 OpenCode 比较，正在进行。

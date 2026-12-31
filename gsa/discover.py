@@ -133,6 +133,10 @@ class Discover(Guard):
         self.gw = self.finder if re.fullmatch(r"repro\d+", name) else self.main
         try:
             return super().stage(name, *a, **kw)
+        except (BudgetExceeded, RuntimeError) as e:
+            if self.gw is self.main:
+                raise
+            raise StageFailed(f"finder unavailable: {str(e)[:160]}")      # the main model takes over
         finally:
             self.gw = self.main
 
@@ -160,7 +164,7 @@ Call submit with the flaws you suspect in this piece (at most 4), each with file
 {c}"""}], tool, "sweep", reasoning_effort="none")["message"]
                 got = [x for call in m.get("tool_calls") or [] for x in json.loads(call["function"]["arguments"])["findings"]]
                 return [{**x, "pass": n} for x in got if x.get("location") and x.get("title")]
-            except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            except (BudgetExceeded, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
                 return None
         for n, size in enumerate(sizes, 1):
             todo = pieces(code, size)
