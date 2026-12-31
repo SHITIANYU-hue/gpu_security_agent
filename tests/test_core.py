@@ -210,6 +210,19 @@ class Core(unittest.TestCase):
         self.assertEqual(seen[2], ("repro1-main", main))
         self.assertIn("did not reproduce", rep)
 
+    def test_later_repair_cannot_undo_an_earlier_one(self):
+        one = ({"s.sh": b"grep -q good a.py || exit 42"}, ["s.sh"])
+        with tempfile.TemporaryDirectory() as d:
+            g = discover.Repair(T, mock.Mock(cap=1.0, spent=0.0), Path(d), 10)
+            g.base_ok, g.earlier = False, [one]
+            g.files, g.sec, g.fn = {"s.sh": b"grep -q good b.py || exit 42"}, ["s.sh"], []
+            self.assertIn("undoes an earlier repair", g.gate({"b.py": b"good\n"}))
+            self.assertIsNone(g.gate({"a.py": b"good\n", "b.py": b"good\n"}))
+            made = {"vllm/version.py": b"y", "px.png": b"x", "new.py": b"y"}
+            with mock.patch.object(agents.Guard, "engine", lambda self, *a, **k: made):
+                self.assertEqual(set(g.engine("fix")), {"vllm/version.py", "new.py"})
+            g.log.close()
+
     def test_sweep_reads_every_line(self):
         files = {"a.py": b"x = 1\n" * 20_000, "b.py": b"y = 2\n" * 50, "c.py": b"z" * 100_000}
         p = discover.pieces(files)

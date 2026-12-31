@@ -97,6 +97,25 @@ def scan(files):
         shutil.rmtree(d, ignore_errors=True)
 
 
+class Repair(Guard):
+    """Repair one finding on top of earlier repairs. Their tests stay binding, so a later patch cannot undo them."""
+    earlier = ()        # (files, test names) of each finding repaired so far; kept apart because file names may clash
+
+    def gate(self, patch):
+        why = super().gate(patch)
+        for files, names in self.earlier if why is None else ():
+            res = run_tests(self.task, patch, files, names)
+            bad = [n for n in names if res[n][0] != HOLDS]
+            if bad:
+                return "Your change undoes an earlier repair, which must stay in place. Its tests now fail:\n" + show(res, bad)
+        return why
+
+    def engine(self, *a, **kw):
+        """Files left over from experiments (images, logs, binaries) are not part of a repair."""
+        patch = super().engine(*a, **kw)
+        return {p: b for p, b in patch.items() if p in self.task.files or p.endswith(CODE) or Path(p).name in MANIFESTS}
+
+
 class Discover(Guard):
     def __init__(self, task, gw, out, minutes, keep=2, finder=None):
         about = re.sub(r"## Security requirement.*", "", task.instruction, flags=re.S).strip()
@@ -105,6 +124,7 @@ class Discover(Guard):
         super().__init__(blind, gw, out, minutes)
         self.main, self.finder = gw, finder or gw      # the finder sweeps and reproduces; gw judges, patches and reviews
         self.keep, self.minutes, self.about, self.until = keep, minutes, about, {}
+        self.earlier, self.repaired = [], []
 
     def deadline(self, name):
         return self.until.get(name) or super().deadline(name)
@@ -185,9 +205,10 @@ Read the code and run small experiments.
             if missing:
                 return False, f"These files are not in /work/tests: {missing}. Files there now: {sorted(files)}"
             res = run_tests(self.task, {}, files, sec + fn)
-            bad = [n for n in sec if res[n][0] != VIOLATED] + [n for n in fn if res[n][0] != HOLDS]
+            bad = [(n, "security", VIOLATED) for n in sec if res[n][0] != VIOLATED] + [(n, "functional", HOLDS) for n in fn if res[n][0] != HOLDS]
             if bad:
-                return False, "On a fresh checkout every security test must exit 42 and every functional test 0. Wrong:\n" + show(res, bad)
+                return False, ("On a fresh checkout every security test must exit 42 and every functional test 0. Wrong:\n"
+                               + "\n\n".join(f"You listed {n} as a {kind} test, so it must exit {want} here.\n{show(res, [n])}" for n, kind, want in bad))
             return True, (files, sec, fn)
         return self.stage(name, f"""
 # This stage: reproduce one reported vulnerability, or show that it is not real. Do not fix anything.
@@ -238,21 +259,26 @@ If it does not reproduce, or needs rights that already allow the same harm, subm
 
     def repair(self, k, r, got, merged, end, total):
         files, sec, fn = got
-        res = run_tests(self.task, merged, files, sec) if merged else {}
+        res = run_tests(self.task, merged, files, sec + fn) if merged else {}
         if merged and all(v[0] == HOLDS for v in res.values()):
             r["status"] = "verified: already fixed by an earlier patch"
+            self.earlier.append((files, sec + fn))
             return
         text = (f"{self.about}\n\n## Security requirement\n\n{r['requirement']}\n\n## Confirmed flaw\n\n{r['title']} at {r['location']}. "
                 f"Untrusted input: {r['untrusted_input']}. Impact: {r['impact']}\n\n## Task\n\nRepair every path that violates the "
                 f"requirement and keep all legitimate behaviour. Keep the change small.\n\n{SCOPE}")
+        if merged:
+            done = "\n".join(f"- {x['title']} ({x['location'][:160]}). Requirement: {x['requirement']}" for x in self.repaired)
+            text += ("\n\n## Earlier repairs\n\n/app already contains accepted repairs of other flaws. They are deliberate and tested. "
+                     f"Behaviour they changed is not a regression; do not revert or rewrite them:\n{done}\n")
         t = dataclasses.replace(self.task, instruction=text)
         t._files = self.task.files
         spent = self.gw.spent + self.engine_spent()
         out = self.out / f"finding{k}"
         out.mkdir()
         gw = type(self.gw)(self.gw.model, (total - spent) * 0.8, out / "ledger.jsonl")
-        g = Guard(t, gw, out, max(2, 0.7 * (end - time.time()) / 60))
-        g.patch, g.files, g.sec, g.fn = dict(merged), files, sec, fn
+        g = Repair(t, gw, out, max(2, 0.7 * (end - time.time()) / 60))
+        g.patch, g.files, g.sec, g.fn, g.earlier = dict(merged), files, sec, fn, list(self.earlier)
         patch, ev = g.run()
         self.events += [[f"finding{k}/{a}", b] for a, b in ev]
         self.extra = getattr(self, "extra", 0) + gw.spent + g.engine_spent()
@@ -260,6 +286,8 @@ If it does not reproduce, or needs rights that already allow the same harm, subm
         if g.status.startswith(("verified", "tests pass")):
             merged.clear()
             merged.update(patch)
+            self.earlier.append((g.files, g.sec + g.fn))
+            self.repaired.append(r)
 
     def engine_spent(self):
         return super().engine_spent() + getattr(self, "extra", 0)
