@@ -1,4 +1,4 @@
-import json, tempfile, unittest, urllib.error
+import http.client, io, json, tempfile, unittest, urllib.error
 from pathlib import Path
 from unittest import mock
 from gsa import agents, discover, gateway, host, loop, tasks
@@ -254,6 +254,17 @@ class Core(unittest.TestCase):
         got = discover.merge([n("a/x.go:300", 1, 90), n("x.go:10-20", 1), n("a/x.go:12", 2), n("a/x.go line 14", 2), n("somewhere", 3, "high")])
         self.assertEqual([(g["votes"], g["location"]) for g in got][:2], [(2, "x.go:10-20"), (1, "a/x.go:300")])
         self.assertEqual(len(got), 3)
+
+    def test_broken_replies_and_busy_credit_are_retried(self):
+        with tempfile.TemporaryDirectory() as d:
+            g = gateway.Gateway("local/m", 1, Path(d) / "l")
+            ok = io.BytesIO(b'{"choices": [{"message": {}}], "usage": {}}')
+            busy = lambda text: urllib.error.HTTPError("u", 402, "x", {}, io.BytesIO(text))
+            with mock.patch.object(gateway.time, "sleep"), mock.patch("urllib.request.urlopen") as u:
+                u.side_effect = [http.client.IncompleteRead(b"x"), busy(b"in_flight_budget_exhausted"), ok]
+                self.assertEqual(g.chat([], [], "x"), {"message": {}})
+                u.side_effect = [busy(b"Insufficient credits"), ok]
+                self.assertRaises(RuntimeError, g.chat, [], [], "x")
 
     def test_budget(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(gateway, "load_key", lambda: "k"):

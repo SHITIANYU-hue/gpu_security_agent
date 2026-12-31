@@ -1,5 +1,5 @@
 """The only path to the model. Pins one model, reserves worst-case cost before each call, writes a ledger."""
-import json, os, threading, time, urllib.error, urllib.request
+import http.client, json, os, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
 API = "https://openrouter.ai/api/v1"
@@ -83,7 +83,7 @@ class Gateway:
 
     def chat(self, messages, tools, stage, **extra):
         err = None
-        for wait in (0, 5, 20, 60):
+        for wait in (0, 5, 20, 60, 120):
             time.sleep(wait)
             settle, d = None, None
             try:
@@ -92,10 +92,11 @@ class Gateway:
                     d = json.load(r)
             except urllib.error.HTTPError as e:
                 err = f"HTTP {e.code}: {e.read()[:800].decode('utf-8', 'replace')}"
-                if e.code not in (408, 409, 429) and e.code < 500:
+                # A 402 of this kind passes once other requests settle; any other 402 means the account is empty.
+                if e.code not in (408, 409, 429) and e.code < 500 and "in_flight_budget" not in err:
                     raise RuntimeError(err)
                 continue
-            except (OSError, ValueError) as e:
+            except (OSError, ValueError, http.client.HTTPException) as e:        # HTTPException: the reply broke off midway
                 err = repr(e)
                 continue
             finally:

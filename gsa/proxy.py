@@ -27,7 +27,9 @@ class H(BaseHTTPRequestHandler):
         except BudgetExceeded as e:
             return self.fail(402, f"budget exhausted: {e}")
         except urllib.error.HTTPError as e:
-            return self.fail(e.code, e.read()[:2000].decode("utf-8", "replace"))
+            msg = e.read()[:2000].decode("utf-8", "replace")
+            # opencode gives up on 402 but retries 429; this kind of 402 passes once other requests settle.
+            return self.fail(429 if e.code == 402 and "in_flight_budget" in msg else e.code, msg)
         except Exception as e:
             return self.fail(502, repr(e))
         usage = None
