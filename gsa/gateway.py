@@ -11,13 +11,17 @@ class BudgetExceeded(Exception):
     pass
 
 
-def load_key():
-    if os.environ.get("OPENROUTER_API_KEY"):
-        return os.environ["OPENROUTER_API_KEY"]
-    for l in (Path.home() / ".config/gpu_security_agent/openrouter.env").read_text().splitlines():
-        if l.startswith("OPENROUTER_API_KEY="):
+def setting(name, file):
+    if os.environ.get(name):
+        return os.environ[name]
+    for l in (Path.home() / ".config/gpu_security_agent" / file).read_text().splitlines():
+        if l.startswith(name + "="):
             return l.split("=", 1)[1].strip()
-    raise RuntimeError("no OpenRouter key")
+    raise RuntimeError(f"{name} is not set")
+
+
+def load_key():
+    return setting("OPENROUTER_API_KEY", "openrouter.env")
 
 
 class Gateway:
@@ -25,13 +29,19 @@ class Gateway:
         self.model, self.cap, self.ledger = model, cap_usd, Path(ledger)
         self.lock, self.spent, self.held = threading.Lock(), 0.0, 0.0
         self.tokens = {"in": 0, "out": 0, "calls": 0}
+        self.alt = False
         if model.startswith("local/"):      # free, never leaves our machines, but a small context window
             self.model, self.api, self.key, self.pin, self.pout = model[6:], LOCAL, "unused", 0.0, 0.0
             self.max_out, self.window = 8000, (170_000, 90_000)
             return
-        self.api, self.key, self.max_out, self.window = API, load_key(), MAX_OUT, (700_000, 300_000)
+        self.max_out, self.window = MAX_OUT, (700_000, 300_000)
+        self.alt = model.startswith("alt/")     # a second OpenAI-compatible provider; costs are counted at OpenRouter's list price
+        if self.alt:
+            self.model, self.api, self.key = model[4:], setting("GSA_ALT_API", "alt.env"), setting("GSA_ALT_KEY", "alt.env")
+        else:
+            self.api, self.key = API, load_key()
         with urllib.request.urlopen(API + "/models", timeout=60) as r:
-            info = next((m for m in json.load(r)["data"] if m["id"] == model), None)
+            info = next((m for m in json.load(r)["data"] if m["id"] == model or self.alt and m["id"].split("/")[-1] == self.model), None)
         if not info:
             raise ValueError(f"unknown model {model}")
         self.pin, self.pout = float(info["pricing"]["prompt"]), float(info["pricing"]["completion"])
@@ -46,6 +56,10 @@ class Gateway:
             req.pop("tools"), req.pop("tool_choice", None)
         out = min(int(body.get("max_tokens") or body.get("max_completion_tokens") or self.max_out), self.max_out)
         req.update(model=self.model, max_tokens=out, usage={"include": True})
+        if self.alt:
+            req.pop("usage")
+            if req.get("stream"):
+                req["stream_options"] = {"include_usage": True}
         raw = json.dumps(req).encode()
         hold = len(raw) / 3 * self.pin + out * self.pout
         with self.lock:
@@ -61,6 +75,8 @@ class Gateway:
             u = usage or {}
             # No usage reported on a call that was sent: charge the reservation, never zero.
             cost = float(u["cost"]) if u.get("cost") is not None else (0.0 if usage == {} else hold)
+            if self.alt and u.get("prompt_tokens") is not None:
+                cost = u["prompt_tokens"] * self.pin + u.get("completion_tokens", 0) * self.pout
             with self.lock:
                 self.held -= hold
                 self.spent += cost
@@ -72,7 +88,7 @@ class Gateway:
                                         "cost": cost, "usage": u}) + "\n")
         try:
             r = urllib.request.urlopen(urllib.request.Request(self.api + "/chat/completions", raw, {
-                "Authorization": "Bearer " + self.key, "Content-Type": "application/json"}), timeout=600)
+                "Authorization": "Bearer " + self.key, "Content-Type": "application/json", "User-Agent": "gpu-security-agent"}), timeout=600)
         except urllib.error.HTTPError:
             settle({})
             raise

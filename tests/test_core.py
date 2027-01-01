@@ -1,4 +1,4 @@
-import http.client, io, json, tempfile, unittest, urllib.error
+import http.client, io, json, os, tempfile, unittest, urllib.error
 from pathlib import Path
 from unittest import mock
 from gsa import agents, discover, gateway, host, loop, tasks
@@ -286,6 +286,25 @@ class Core(unittest.TestCase):
             self.assertEqual(len(sent), 1)
             self.assertEqual(sent[0]["model"], "qwen/qwen4-35b-a3b")
             self.assertFalse({"plugins", "tools"} & set(sent[0]))
+
+    def test_second_provider(self):
+        listing = {"data": [{"id": "google/gemini-x", "pricing": {"prompt": "1e-6", "completion": "1e-5"}}]}
+        reply = {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 1000, "completion_tokens": 100}}
+        sent = []
+
+        def fake(req, timeout):
+            if isinstance(req, str):
+                return io.BytesIO(json.dumps(listing).encode())
+            sent.append((req.full_url, req.headers["Authorization"], json.loads(req.data)))
+            return io.BytesIO(json.dumps(reply).encode())
+        env = {"GSA_ALT_API": "https://alt.example/v1", "GSA_ALT_KEY": "k2"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), mock.patch("urllib.request.urlopen", fake):
+            g = gateway.Gateway("alt/gemini-x", 5, Path(d) / "l")
+            g.chat([], None, "x")
+        self.assertEqual(sent[0][0], "https://alt.example/v1/chat/completions")
+        self.assertEqual(sent[0][1], "Bearer k2")
+        self.assertEqual(sent[0][2]["model"], "gemini-x")
+        self.assertAlmostEqual(g.spent, 0.002)
 
 
 if __name__ == "__main__":

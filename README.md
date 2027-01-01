@@ -31,6 +31,9 @@ python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepse
 # 自己部署的模型（Ollama，默认 127.0.0.1:11460，可用 GSA_LOCAL_API 改）先扫全部代码并尝试复现，外部模型判断、修补和审查；它做不到时由外部模型接手
 python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepseek-v4.1-flash --finder local/模型名 --cap 3 --minutes 120
 
+# 换一家兼容 OpenAI 接口的服务商：设置 GSA_ALT_API 和 GSA_ALT_KEY，模型名前加 alt/（花费按 OpenRouter 标价估算）
+python3 -m gsa.cli run --agent guard --tasks real-19a --model alt/gemini-4-neon --cap 8
+
 # 对照组：原版 OpenCode
 python3 -m gsa.cli run --agent opencode --tasks real-19a --model deepseek/deepseek-v4.1-flash --cap 0.6
 
