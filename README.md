@@ -4,6 +4,8 @@ Finds security flaws in GPU infrastructure code (inference servers, schedulers, 
 
 ## How it works
 
+[docs/architecture.md](docs/architecture.md) explains the design and walks through one real run.
+
 ```
 inventory -> scanner (known CVEs, misconfigurations) ------------------------> report -> human review
           -> code audit -> reproduce -> patch (OpenCode) -> critic -> verifier -> report
