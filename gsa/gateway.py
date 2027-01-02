@@ -1,4 +1,4 @@
-"""The only path to the model. Pins one model, reserves worst-case cost before each call, writes a ledger."""
+"""The only path to the model. Pins one model, reserves cost before each call, writes a ledger."""
 import http.client, json, os, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
@@ -29,6 +29,7 @@ class Gateway:
         self.model, self.cap, self.ledger = model, cap_usd, Path(ledger)
         self.lock, self.spent, self.held = threading.Lock(), 0.0, 0.0
         self.tokens = {"in": 0, "out": 0, "calls": 0}
+        self.recent = []        # cost of the latest calls
         self.alt = False
         if model.startswith("local/"):      # free, never leaves our machines, but a small context window
             self.model, self.api, self.key, self.pin, self.pout = model[6:], LOCAL, "unused", 0.0, 0.0
@@ -63,6 +64,11 @@ class Gateway:
         raw = json.dumps(req).encode()
         hold = len(raw) / 3 * self.pin + out * self.pout
         with self.lock:
+            # The worst case is many times the real cost when the prompt is cached, and reserving it stopped long runs at about
+            # 60% of the cap. Once three calls are known, reserve three times the dearest recent one; the cap can then be
+            # overshot by part of one call.
+            if len(self.recent) >= 3:
+                hold = min(hold, 3 * max(self.recent))
             if self.spent + self.held + hold > self.cap:
                 raise BudgetExceeded(f"spent ${self.spent:.3f} of ${self.cap:.2f}")
             self.held += hold
@@ -80,6 +86,8 @@ class Gateway:
             with self.lock:
                 self.held -= hold
                 self.spent += cost
+                if u.get("prompt_tokens") is not None:
+                    self.recent = (self.recent + [cost])[-10:]
                 self.tokens["in"] += u.get("prompt_tokens", 0)
                 self.tokens["out"] += u.get("completion_tokens", 0)
                 self.tokens["calls"] += 1

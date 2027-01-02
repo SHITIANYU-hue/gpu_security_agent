@@ -306,6 +306,20 @@ class Core(unittest.TestCase):
         self.assertEqual(sent[0][2]["model"], "gemini-x")
         self.assertAlmostEqual(g.spent, 0.002)
 
+    def test_reservation_follows_real_cost(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(gateway, "load_key", lambda: "k"):
+            g = gateway.Gateway("qwen/qwen4-35b-a3b", 1.0, Path(d) / "l")
+            g.pin, g.pout = 1e-6, 1e-5          # worst case per call: 0.32 for the output alone
+            reply = json.dumps({"choices": [{"message": {}}], "usage": {"prompt_tokens": 9, "completion_tokens": 1, "cost": 0.05}})
+            n = 0
+            with mock.patch("urllib.request.urlopen", lambda req, timeout: io.BytesIO(reply.encode())):
+                with self.assertRaises(gateway.BudgetExceeded):
+                    while n < 100:
+                        g.chat([], None, "x")
+                        n += 1
+            self.assertEqual(n, 17)             # 0.85 spent; the worst-case rule would have stopped at 0.70
+            self.assertLessEqual(g.spent, g.cap)
+
 
 if __name__ == "__main__":
     unittest.main()
