@@ -24,6 +24,30 @@ def load_key():
     return setting("OPENROUTER_API_KEY", "openrouter.env")
 
 
+def reasoning_out(messages):
+    """OpenCode and OpenRouter keep a model's reasoning in reasoning_details; other providers read it back as reasoning_content.
+    Without it the model forgets its own thinking after every tool call and thinks everything through again."""
+    res = []
+    for m in messages:
+        m = dict(m)
+        details, plain = m.pop("reasoning_details", None) or [], m.pop("reasoning", None)
+        text = "".join(d.get("text") or "" for d in details) or plain
+        if text and not m.get("reasoning_content"):
+            m["reasoning_content"] = text
+        res.append(m)
+    return res
+
+
+def reasoning_in(reply):
+    """The same the other way round, for a whole reply or one streamed chunk."""
+    for c in reply.get("choices") or []:
+        for m in (c.get("delta"), c.get("message")):
+            text = m.pop("reasoning_content", None) if m else None
+            if text and not m.get("reasoning_details"):
+                m.update(reasoning=text, reasoning_details=[{"type": "reasoning.text", "text": text, "index": 0}])
+    return reply
+
+
 class Gateway:
     def __init__(self, model, cap_usd, ledger):
         self.name = self.model = model          # name keeps the local/ or alt/ prefix; model is what the provider is sent
@@ -61,6 +85,7 @@ class Gateway:
         req.update(model=self.model, max_tokens=out, usage={"include": True})
         if self.alt:
             req.pop("usage")
+            req["messages"] = reasoning_out(req["messages"])
             if req.get("stream"):
                 req["stream_options"] = {"include_usage": True}
         raw = json.dumps(req).encode()
@@ -117,6 +142,8 @@ class Gateway:
                 r, settle = self.open({"messages": messages, "tools": tools, **extra}, stage)
                 with r:
                     d = json.load(r)
+                if self.alt:
+                    d = reasoning_in(d)
             except urllib.error.HTTPError as e:
                 err = f"HTTP {e.code}: {e.read()[:800].decode('utf-8', 'replace')}"
                 # A 402 of this kind passes once other requests settle; any other 402 means the account is empty.

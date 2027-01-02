@@ -1,7 +1,7 @@
 """Runs in its own container so opencode can reach the model, and only the model, from an offline sandbox."""
 import json, os, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from gsa.gateway import BudgetExceeded, Gateway
+from gsa.gateway import BudgetExceeded, Gateway, reasoning_in
 
 GW = Gateway(os.environ["GSA_MODEL"], float(os.environ["GSA_CAP"]), "/ledger/ledger.jsonl")
 
@@ -42,11 +42,15 @@ class H(BaseHTTPRequestHandler):
                     for line in r:
                         if line.startswith(b"data: {") and b'"usage"' in line:
                             usage = json.loads(line[6:]).get("usage") or usage
+                        if GW.alt and line.startswith(b"data: {") and b'"reasoning_content"' in line:
+                            line = b"data: " + json.dumps(reasoning_in(json.loads(line[6:]))).encode() + b"\n"
                         self.wfile.write(line)
                         self.wfile.flush()
                 else:
                     raw = r.read()
                     usage = json.loads(raw).get("usage")
+                    if GW.alt:
+                        raw = json.dumps(reasoning_in(json.loads(raw))).encode()
                     self.wfile.write(raw)
         finally:
             settle(usage)

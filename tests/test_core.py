@@ -311,6 +311,19 @@ class Core(unittest.TestCase):
         self.assertAlmostEqual(first, 0.002)
         self.assertAlmostEqual(g.spent - first, 0.00119)        # cached tokens at the cached price
 
+    def test_second_provider_gets_its_reasoning_back(self):
+        chunk = {"choices": [{"delta": {"reasoning_content": "think"}}]}
+        d = gateway.reasoning_in(chunk)["choices"][0]["delta"]
+        self.assertEqual((d["reasoning"], d["reasoning_details"][0]["text"]), ("think", "think"))
+        self.assertNotIn("reasoning_content", d)
+        sent = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "", "reasoning": "x",
+                 "reasoning_details": [{"type": "reasoning.text", "text": "thi"}, {"type": "reasoning.text", "text": "nk"}]}]
+        got = gateway.reasoning_out(sent)
+        self.assertEqual(got[1], {"role": "assistant", "content": "", "reasoning_content": "think"})
+        self.assertEqual(got[0], sent[0])
+        self.assertIn("reasoning_details", sent[1])     # the caller's history is left alone
+        self.assertEqual(gateway.reasoning_out([{"role": "assistant", "reasoning": "x"}])[0]["reasoning_content"], "x")
+
     def test_reservation_follows_real_cost(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(gateway, "load_key", lambda: "k"):
             g = gateway.Gateway("qwen/qwen4-35b-a3b", 1.0, Path(d) / "l")
