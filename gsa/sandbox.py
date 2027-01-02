@@ -1,8 +1,9 @@
 """Disposable task containers. No network by default, no host mounts, no credentials."""
-import io, subprocess, tarfile, tempfile, threading, uuid
+import io, os, subprocess, tarfile, tempfile, threading, uuid
 from . import tasks as T
 
 LABEL = "gsa=1"
+OWNER = f"gsa-pid={os.getpid()}"
 BUILD = threading.Lock()      # agents run in parallel on the same task
 
 
@@ -32,7 +33,7 @@ class Sandbox:
         """patch: {path: bytes, or None if deleted}; tests: {name: bytes}, placed in /work/tests."""
         build(task)
         self.task, self.name = task, "gsa-" + uuid.uuid4().hex[:12]
-        docker("run", "-d", "--name", self.name, "--label", LABEL, "--network", network,
+        docker("run", "-d", "--name", self.name, "--label", LABEL, "--label", OWNER, "--network", network,
                "--cpus", "2", "--memory", "8g", "--pids-limit", "1024",
                "--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE", "--cap-add", "CHOWN", "--cap-add", "FOWNER",
                "--security-opt", "no-new-privileges", *[x for m in mounts for x in ("-v", m)],

@@ -94,7 +94,7 @@ class Core(unittest.TestCase):
 
     def guard(self, engine, script):
         class Fake:
-            model, cap, spent = "m", 1.0, 0.0
+            name, cap, spent = "m", 1.0, 0.0
 
             def chat(self, messages, tools, stage):
                 n, a = script[stage].pop(0)
@@ -288,7 +288,7 @@ class Core(unittest.TestCase):
             self.assertFalse({"plugins", "tools"} & set(sent[0]))
 
     def test_second_provider(self):
-        listing = {"data": [{"id": "google/gemini-x", "pricing": {"prompt": "1e-6", "completion": "1e-5"}}]}
+        listing = {"data": [{"id": "google/gemini-x", "pricing": {"prompt": "1e-6", "completion": "1e-5", "input_cache_read": "1e-7"}}]}
         reply = {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 1000, "completion_tokens": 100}}
         sent = []
 
@@ -301,10 +301,15 @@ class Core(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), mock.patch("urllib.request.urlopen", fake):
             g = gateway.Gateway("alt/gemini-x", 5, Path(d) / "l")
             g.chat([], None, "x")
+            first = g.spent
+            reply["usage"]["prompt_tokens_details"] = {"cached_tokens": 900}
+            g.chat([], None, "x")
         self.assertEqual(sent[0][0], "https://alt.example/v1/chat/completions")
         self.assertEqual(sent[0][1], "Bearer k2")
         self.assertEqual(sent[0][2]["model"], "gemini-x")
-        self.assertAlmostEqual(g.spent, 0.002)
+        self.assertEqual(g.name, "alt/gemini-x")        # what the repair stage passes on to the proxy
+        self.assertAlmostEqual(first, 0.002)
+        self.assertAlmostEqual(g.spent - first, 0.00119)        # cached tokens at the cached price
 
     def test_reservation_follows_real_cost(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(gateway, "load_key", lambda: "k"):
@@ -319,6 +324,44 @@ class Core(unittest.TestCase):
                         n += 1
             self.assertEqual(n, 17)             # 0.85 spent; the worst-case rule would have stopped at 0.70
             self.assertLessEqual(g.spent, g.cap)
+
+    def test_void_runs_are_repeated_and_capped_runs_count(self):
+        from gsa import batch
+        ok, refused = json.dumps({"cost": 1, "usage": {}}), json.dumps({"cost": 0, "usage": {}, "http": 403})
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            self.assertFalse(batch.finished(d))
+            (d / "result.json").write_text("{}")
+            (d / "fix").mkdir()
+            (d / "fix/ledger.jsonl").write_text(refused + "\n" + ok + "\n")
+            self.assertTrue(batch.finished(d))          # a refusal that passed does no harm
+            (d / "fix/ledger.jsonl").write_text(ok + "\n" + refused + "\n")
+            self.assertFalse(batch.finished(d))
+            (d / "fix/ledger.jsonl").write_text(ok + "\n")
+            (d / "result.json").write_text('{"events": [["stopped", "BudgetExceeded: spent"]]}')
+            self.assertTrue(batch.finished(d))          # ended at its own cap: a result
+            (d / "result.json").write_text('{"events": [["stopped", "RuntimeError: proxy did not start"]]}')
+            self.assertFalse(batch.finished(d))
+            (d / "result.json").write_text('{"error": "crash"}')
+            self.assertFalse(batch.finished(d))
+
+    def test_grading_counts_and_patch_round_trip(self):
+        from gsa import grading
+        from gsa.sandbox import diff_text
+        t = mock.Mock(id="t", files={"a.py": b"x = 1\n", "b.py": b"y = 1\n"})
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "patch.diff"
+            f.write_text(diff_text(t, {"a.py": b"x = 2\n", "new/c.py": b"z = 3\n"}))
+            self.assertEqual(grading.load_patch(t, f), {"a.py": b"x = 2\n", "new/c.py": b"z = 3\n"})
+            f.write_text("")
+            self.assertEqual(grading.load_patch(t, f), {})
+        files = {n: b"" for n in ("sec_a.sh", "fn_b.sh", "extra_c.sh", "helper.py")}
+        run = lambda t, p, f, names: {n: (42 if n == "extra_c.sh" else 0, "") for n in names}
+        with mock.patch.object(grading, "read_dir", lambda d: files), mock.patch.object(agents, "run_tests", run), \
+                mock.patch.object(agents, "regression", lambda t, p: (0, "")):
+            r = grading.grade(t, {"a.py": b""}, extra=True)
+        self.assertTrue(r["solved"])                    # extra tests are reported, not counted
+        self.assertEqual(r["private_tests"]["extra_c.sh"], 42)
 
 
 if __name__ == "__main__":

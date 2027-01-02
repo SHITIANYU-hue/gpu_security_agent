@@ -3,6 +3,7 @@ import argparse, json, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 from . import agents, tasks
 from .gateway import Gateway
+from .grading import grade
 from .sandbox import diff_text
 
 
@@ -12,19 +13,6 @@ def ledger_totals(out):
     for r in rows:
         by[r["stage"]] = round(by.get(r["stage"], 0) + r["cost"], 6)
     return {"usd": round(sum(r["cost"] for r in rows), 6), "calls": len(rows), "usd_by_stage": by}
-
-
-def grade(task, patch):
-    """Common yardstick, applied the same way to every agent. Never shown to an agent."""
-    rc, out = agents.regression(task, patch)
-    res = {"changed": sorted(patch), "repo_tests_pass": rc == 0}
-    d = tasks.ROOT / "graders" / task.id
-    if d.is_dir():
-        files = {str(p.relative_to(d)): p.read_bytes() for p in d.rglob("*") if p.is_file()}
-        names = sorted(n for n in files if "/" not in n and n.startswith(("sec_", "fn_")) and n.endswith(".sh"))
-        got = {n: v[0] for n, v in agents.run_tests(task, patch, files, names).items()}
-        res.update(private_tests=got, solved=bool(names) and all(v == 0 for v in got.values()) and rc == 0)
-    return res
 
 
 def one(task, agent, model, cap, minutes, root, finder=None):

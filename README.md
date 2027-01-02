@@ -22,9 +22,12 @@ inventory -> scanner (known CVEs, misconfigurations) ------------------------> r
 
 ## Usage
 
-You need Docker, Python 3.11 or later, the OpenCode binary at `vendor/opencode`, and `OPENROUTER_API_KEY` in the environment.
+You need Linux on x86-64, Docker, Python 3.11 or later, and `OPENROUTER_API_KEY` in the environment. There are no Python packages to install.
 
 ```bash
+# Once: download the OpenCode version we test with and check its checksum
+./setup.sh
+
 # Repair one GPUArmorBench task, given its security requirement
 python3 -m gsa.cli run --agent guard --tasks real-19a --model deepseek/deepseek-v4.1-flash --cap 3 --minutes 90
 
@@ -36,7 +39,7 @@ python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepse
 python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepseek-v4.1-flash --finder local/MODEL --cap 5 --minutes 120
 
 # Another OpenAI-compatible provider: set GSA_ALT_API and GSA_ALT_KEY and prefix the model with alt/.
-# It must support tool calls. Cost is estimated at OpenRouter's list price
+# It must support tool calls. Cost is counted at OpenRouter's list price, with cached tokens at the cached price
 python3 -m gsa.cli run --agent guard --tasks real-19a --model alt/gemini-4-neon --cap 8
 
 # Baseline: stock OpenCode
@@ -47,6 +50,29 @@ python3 -m gsa.host root@HOST --key KEYFILE --out runs/host
 ```
 
 Results go to `runs/`. Run the tests with `python3 -m unittest tests.test_core`.
+
+## Running the whole benchmark
+
+```bash
+# Every task, both agents. Start the same command again to resume
+python3 -m gsa.batch --name full --agent guard opencode --model deepseek/deepseek-v4.1-flash --cap 3 --jobs 6
+
+python3 -m gsa.grading regrade full                    # score the stored patches with your private tests
+python3 -m gsa.grading compare full guard opencode     # solved, cost, time, and a paired test
+```
+
+The task images and source code are downloaded on first use. Six parallel jobs need about 12 CPU cores and up to 48 GB of memory. A run counts even if it ended at its own cost cap. It is repeated only if our program crashed or the provider or account failed.
+
+GPUArmorBench keeps its official tests private, so a score needs tests of your own, one folder per task:
+
+```
+graders/TASK/sec_NAME.sh         security test: exit 0 = holds, 42 = violated
+graders/TASK/fn_NAME.sh          functional test: must pass before and after the repair
+graders/TASK/extra_NAME.sh       reported but not counted, for cases people could argue about
+reference/TASK/files/PATH        a repair of your own, to prove the tests can be passed
+```
+
+`python3 -m gsa.grading check TASK` confirms that the security tests fail on the original code and that everything passes on your repair. Write the tests before you look at any patch. Our own tests and repairs are not in this repository: once public, they would be answers that a model can look up.
 
 ## Code
 
@@ -59,6 +85,10 @@ Results go to `runs/`. Run the tests with `python3 -m unittest tests.test_core`.
 | `gsa/sandbox.py` | Offline throwaway containers |
 | `gsa/gateway.py`, `gsa/proxy.py` | Model access, spending cap, cost log |
 | `gsa/tasks.py` | Loads GPUArmorBench tasks |
+| `gsa/cli.py` | Runs agents on chosen tasks |
+| `gsa/batch.py` | Runs agents on the whole benchmark, with resume |
+| `gsa/grading.py` | Checks private tests, scores stored patches, compares two agents |
+| `setup.sh` | Installs the pinned OpenCode build |
 
 ## Results
 

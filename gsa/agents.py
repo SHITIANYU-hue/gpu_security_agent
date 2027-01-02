@@ -2,7 +2,7 @@
 import json, os, subprocess, time, uuid
 from .gateway import BudgetExceeded
 from .loop import StageFailed, run_stage
-from .sandbox import LABEL, Sandbox, diff_text, docker
+from .sandbox import LABEL, OWNER, Sandbox, diff_text, docker
 from .tasks import ROOT
 
 VARIANTS = {            # stages switched on, for ablation
@@ -248,7 +248,7 @@ class Guard(Staged):
         tests = self.sec + self.fn
         note = (f"\n\nTests in /work/tests (run each with bash from /app) must all exit 0 after your change: {tests}. They are examples of "
                 "the requirement, not all of it. Editing them has no effect.") if tests else ""
-        patch, rc = opencode(self.task, self.gw.model, round(cap, 4), self.out / f"opencode-{name}", minutes,
+        patch, rc = opencode(self.task, self.gw.name, round(cap, 4), self.out / f"opencode-{name}", minutes,
                              self.task.instruction + note + extra, self.patch, self.files, name)
         self.events.append([name, f"opencode exit {rc}"])
         return patch
@@ -313,12 +313,16 @@ def opencode(task, model, cap, out, minutes, prompt, patch=None, files=None, sta
            "provider": {"openrouter": {"options": {"baseURL": "http://model-proxy:8080/v1", "apiKey": "unused"},
                                        "models": {model: {"name": model, "tool_call": True, "reasoning": True,
                                                           "limit": {"context": 1000000, "output": 32000}}}}}}
-    from .gateway import load_key
-    docker("network", "create", "--internal", "--label", LABEL, net)
+    from .gateway import load_key, setting
+    if model.startswith("alt/"):
+        keys = {k: setting(k, "alt.env") for k in ("GSA_ALT_API", "GSA_ALT_KEY")}
+    else:
+        keys = {"OPENROUTER_API_KEY": load_key()}
+    docker("network", "create", "--internal", "--label", LABEL, "--label", OWNER, net)
     try:
-        docker("run", "-d", "--name", proxy, "--label", LABEL, "-e", "OPENROUTER_API_KEY", "-e", "GSA_MODEL=" + model,
+        docker("run", "-d", "--name", proxy, "--label", LABEL, "--label", OWNER, *[x for k in keys for x in ("-e", k)], "-e", "GSA_MODEL=" + model,
                "-e", f"GSA_CAP={cap}", "-e", "GSA_STAGE=" + stage, "-e", "PYTHONPATH=/src", "-v", f"{ROOT}/gsa:/src/gsa:ro", "-v", f"{out.resolve()}:/ledger",
-               "python:3.11-slim", "python3", "-m", "gsa.proxy", env={**os.environ, "OPENROUTER_API_KEY": load_key()})
+               "python:3.11-slim", "python3", "-m", "gsa.proxy", env={**os.environ, **keys})
         docker("network", "connect", "--alias", "model-proxy", net, proxy)
         with Sandbox(task, patch, files, network=net, mounts=[f"{binary}:/opt/opencode:ro"]) as sb:
             for _ in range(60):

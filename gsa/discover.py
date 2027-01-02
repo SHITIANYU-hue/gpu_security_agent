@@ -280,7 +280,7 @@ If it does not reproduce, or needs rights that already allow the same harm, subm
         spent = self.gw.spent + self.engine_spent()
         out = self.out / f"finding{k}"
         out.mkdir()
-        gw = type(self.gw)(self.gw.model, (total - spent) * 0.8, out / "ledger.jsonl")
+        gw = type(self.gw)(self.gw.name, (total - spent) * 0.8, out / "ledger.jsonl")
         g = Repair(t, gw, out, max(2, 0.7 * (end - time.time()) / 60))
         g.patch, g.files, g.sec, g.fn, g.earlier = dict(merged), files, sec, fn, list(self.earlier)
         patch, ev = g.run()

@@ -26,7 +26,8 @@ def load_key():
 
 class Gateway:
     def __init__(self, model, cap_usd, ledger):
-        self.model, self.cap, self.ledger = model, cap_usd, Path(ledger)
+        self.name = self.model = model          # name keeps the local/ or alt/ prefix; model is what the provider is sent
+        self.cap, self.ledger = cap_usd, Path(ledger)
         self.lock, self.spent, self.held = threading.Lock(), 0.0, 0.0
         self.tokens = {"in": 0, "out": 0, "calls": 0}
         self.recent = []        # cost of the latest calls
@@ -46,6 +47,7 @@ class Gateway:
         if not info:
             raise ValueError(f"unknown model {model}")
         self.pin, self.pout = float(info["pricing"]["prompt"]), float(info["pricing"]["completion"])
+        self.pcache = float(info["pricing"].get("input_cache_read") or self.pin)
 
     def open(self, body, stage):
         """Send one request. Returns (response, settle); settle(usage) must be called once."""
@@ -74,7 +76,7 @@ class Gateway:
             self.held += hold
         t0, done = time.time(), []
 
-        def settle(usage):
+        def settle(usage, http=None):
             if done:
                 return
             done.append(1)
@@ -82,7 +84,8 @@ class Gateway:
             # No usage reported on a call that was sent: charge the reservation, never zero.
             cost = float(u["cost"]) if u.get("cost") is not None else (0.0 if usage == {} else hold)
             if self.alt and u.get("prompt_tokens") is not None:
-                cost = u["prompt_tokens"] * self.pin + u.get("completion_tokens", 0) * self.pout
+                cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+                cost = (u["prompt_tokens"] - cached) * self.pin + cached * self.pcache + u.get("completion_tokens", 0) * self.pout
             with self.lock:
                 self.held -= hold
                 self.spent += cost
@@ -93,12 +96,12 @@ class Gateway:
                 self.tokens["calls"] += 1
                 with self.ledger.open("a") as f:
                     f.write(json.dumps({"t": t0, "sec": round(time.time() - t0, 1), "stage": stage,
-                                        "cost": cost, "usage": u}) + "\n")
+                                        "cost": cost, "usage": u, **({"http": http} if http else {})}) + "\n")
         try:
             r = urllib.request.urlopen(urllib.request.Request(self.api + "/chat/completions", raw, {
                 "Authorization": "Bearer " + self.key, "Content-Type": "application/json", "User-Agent": "gpu-security-agent"}), timeout=600)
-        except urllib.error.HTTPError:
-            settle({})
+        except urllib.error.HTTPError as e:
+            settle({}, e.code)
             raise
         except BaseException:
             settle(None)
