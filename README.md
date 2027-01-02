@@ -1,61 +1,72 @@
 # GPU Security Agent
 
-在 GPU 基础设施代码（推理服务、调度编排、容器运行时等）和 GPU 服务器上找安全漏洞，写出能复现的测试，修好，再独立验证。补丁只交给人看，不会自动合并。
+Finds security flaws in GPU infrastructure code (inference servers, schedulers, container runtimes) and on GPU servers, proves each code flaw with a failing test, patches it, and checks the patch independently. Patches are for a person to review. Nothing is merged automatically.
 
-## 流程
+## How it works
 
 ```
-盘点 → 扫描器（已知 CVE、错误配置） ┐
-     → 代码审计 agent（代码漏洞）    ┴→ 复现 → 修补（OpenCode） → 审查 → 独立验证 → 报告 → 人工审核
-                                       │                ↑________│ 拿出失败的测试才能打回
-                                       └→ 复现不了就停
+inventory -> scanner (known CVEs, misconfigurations) ------------------------> report -> human review
+          -> code audit -> reproduce -> patch (OpenCode) -> critic -> verifier -> report
+                               |               ^               |
+                               |               +- failing test +
+                               +- does not reproduce: noted, no patch
 ```
 
-- 修补用原版 [OpenCode](https://opencode.ai)，其余由本仓库的控制程序负责。
-- 审查 agent 说补丁有问题，必须给出一个能跑、会失败的测试。
-- 新一版补丁要通过所有测试才会替换旧的。审查没做完时标“审查未完成”，不标“已验证”。
-- 一次修多个漏洞时，后面的补丁必须继续通过前面所有漏洞的测试。
-- 每次运行都在断网的一次性容器里，只能访问指定模型，花费有上限，每次调用都记账。
+- [OpenCode](https://opencode.ai), unmodified, writes the patches. The code in this repository does the rest.
+- The critic can send a patch back only with a test that runs and fails.
+- A new version of a patch replaces the old one only if it passes every test. If the review did not finish, the report says "review unfinished", not "verified".
+- When one repository has several flaws, later patches must keep passing the tests of the earlier ones.
+- Every run happens in throwaway containers without internet access. They can reach one model through a proxy that enforces a spending cap and logs every call.
 
-## 用法
+## Usage
 
-需要 Docker、Python 3.11+，把 OpenCode 可执行文件放到 `vendor/opencode`，并设置 `OPENROUTER_API_KEY`。
+You need Docker, Python 3.11 or later, the OpenCode binary at `vendor/opencode`, and `OPENROUTER_API_KEY` in the environment.
 
 ```bash
-# 已知安全要求，修补一道 GPUArmorBench 题
-python3 -m gsa.cli run --agent guard --tasks real-19a --model deepseek/deepseek-v4.1-flash --cap 0.6
+# Repair one GPUArmorBench task, given its security requirement
+python3 -m gsa.cli run --agent guard --tasks real-19a --model deepseek/deepseek-v4.1-flash --cap 3 --minutes 90
 
-# 不给任何提示，自己找漏洞再修
-python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepseek-v4.1-flash --cap 3 --minutes 120
+# Find and fix flaws with no hint. --finder is the model that reads all the code first and tries to reproduce
+python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepseek-v4.1-flash --finder deepseek/deepseek-v4.1-flash --cap 5 --minutes 120
 
-# 自己部署的模型（Ollama，默认 127.0.0.1:11460，可用 GSA_LOCAL_API 改）先扫全部代码并尝试复现，外部模型判断、修补和审查；它做不到时由外部模型接手
-python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepseek-v4.1-flash --finder local/模型名 --cap 3 --minutes 120
+# The same, with a self-hosted model as the finder (Ollama at 127.0.0.1:11460, or set GSA_LOCAL_API).
+# The main model takes over when the finder cannot reproduce a flaw
+python3 -m gsa.cli run --agent discover --tasks real-19a --model deepseek/deepseek-v4.1-flash --finder local/MODEL --cap 5 --minutes 120
 
-# 换一家兼容 OpenAI 接口的服务商：设置 GSA_ALT_API 和 GSA_ALT_KEY，模型名前加 alt/（花费按 OpenRouter 标价估算）
+# Another OpenAI-compatible provider: set GSA_ALT_API and GSA_ALT_KEY and prefix the model with alt/.
+# It must support tool calls. Cost is estimated at OpenRouter's list price
 python3 -m gsa.cli run --agent guard --tasks real-19a --model alt/gemini-4-neon --cap 8
 
-# 对照组：原版 OpenCode
-python3 -m gsa.cli run --agent opencode --tasks real-19a --model deepseek/deepseek-v4.1-flash --cap 0.6
+# Baseline: stock OpenCode
+python3 -m gsa.cli run --agent opencode --tasks real-19a --model deepseek/deepseek-v4.1-flash --cap 3 --minutes 90
 
-# 只读检查一台 GPU 服务器，只给出建议，不改任何东西
+# Read-only check of a GPU server. Suggests fixes and changes nothing
 python3 -m gsa.host root@HOST --key KEYFILE --out runs/host
 ```
 
-测试：`python3 -m unittest tests.test_core`
+Results go to `runs/`. Run the tests with `python3 -m unittest tests.test_core`.
 
-## 代码
+## Code
 
-| 文件 | 内容 |
+| File | What it does |
 | --- | --- |
-| `gsa/agents.py` | 修补、审查、验证，以及 OpenCode 对照组 |
-| `gsa/discover.py` | 完整流程：盘点、扫描、审计、复现、报告 |
-| `gsa/host.py` | GPU 服务器只读检查 |
-| `gsa/loop.py` | 单个阶段的模型循环 |
-| `gsa/sandbox.py` | 断网的一次性容器 |
-| `gsa/gateway.py`、`gsa/proxy.py` | 模型访问、花费上限、账本 |
+| `gsa/agents.py` | Patching, critic, verifier, and the OpenCode baseline |
+| `gsa/discover.py` | The whole pipeline: inventory, scanner, audit, reproduction, report |
+| `gsa/host.py` | Read-only GPU server check |
+| `gsa/loop.py` | The model loop inside one stage |
+| `gsa/sandbox.py` | Offline throwaway containers |
+| `gsa/gateway.py`, `gsa/proxy.py` | Model access, spending cap, cost log |
+| `gsa/tasks.py` | Loads GPUArmorBench tasks |
 
-## 现状
+## Results
 
-“不给提示、自己找漏洞再修”的流程在两道调试题上试过：real-19a 找到并修好，通过全部自写评分测试；real-28a 找到并修好了主要漏洞，还差一项测试。这两道题参与过调试，不能当成绩。
+Compared with stock OpenCode on tasks from [GPUArmorBench](https://www.blackbox.ai/blog/gpuarmorbench) that were not used during development. Both agents got the same model, brief, spending cap and time limit.
 
-GPUArmorBench 的官方评分器没有公开，正式对比用自写的评分测试，在没有调试过的题上和同一模型的 OpenCode 比较，正在进行。
+| Model | Runs | This agent | OpenCode | Cost per run (this agent / OpenCode) |
+| --- | --- | --- | --- | --- |
+| DeepSeek V4.1 Flash | 10 tasks x 3 | 19 fixed | 16 fixed | $0.52 / $0.20 |
+| Gemini 4 Neon | 5 tasks x 1 | 3 fixed | 3 fixed | $6.36 / $3.61 |
+
+Without any hint about the flaw, the agent fully fixed 1 of the same 10 tasks and part of the problem in 5 others (DeepSeek, one run each).
+
+The benchmark's official tests and grader are private, so these numbers come from our own tests, written before either agent ran on the tasks. They are not leaderboard scores. A task counts as fixed only if all security and functional tests pass and the repository's own tests still pass. A run of both agents on all 96 tasks with DeepSeek is in progress.
