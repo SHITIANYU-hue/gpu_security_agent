@@ -315,6 +315,7 @@ class Core(unittest.TestCase):
         chunk = {"choices": [{"delta": {"reasoning_content": "think"}}]}
         d = gateway.reasoning_in(chunk)["choices"][0]["delta"]
         self.assertEqual((d["reasoning"], d["reasoning_details"][0]["text"]), ("think", "think"))
+        self.assertEqual(d["reasoning_details"][0]["format"], "unknown")        # OpenCode drops it otherwise
         self.assertNotIn("reasoning_content", d)
         sent = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "", "reasoning": "x",
                  "reasoning_details": [{"type": "reasoning.text", "text": "thi"}, {"type": "reasoning.text", "text": "nk"}]}]

@@ -44,7 +44,8 @@ def reasoning_in(reply):
         for m in (c.get("delta"), c.get("message")):
             text = m.pop("reasoning_content", None) if m else None
             if text and not m.get("reasoning_details"):
-                m.update(reasoning=text, reasoning_details=[{"type": "reasoning.text", "text": text, "index": 0}])
+                # Without a format OpenCode takes it for an unsigned Claude block and drops it from the next request.
+                m.update(reasoning=text, reasoning_details=[{"type": "reasoning.text", "text": text, "format": "unknown", "index": 0}])
     return reply
 
 
